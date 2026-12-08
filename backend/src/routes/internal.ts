@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { pool } from '../db/pool.js';
+import { scopeToBrand } from '../db/brand.js';
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
 import { sweepStuckMessages, processSendingBatch } from '../services/senderWorker.js';
@@ -9,7 +10,6 @@ import { processFollowUpSequences } from '../services/sequenceService.js';
 
 const router = Router();
 
-const ADVISORY_LOCK_ID = 918273645;
 let lastTemplateSyncAt = 0;
 
 /**
@@ -29,8 +29,11 @@ const handleTick = async (req: Request, res: Response) => {
   let client;
   try {
     client = await pool.connect();
-    // Try to acquire Postgres advisory lock so concurrent ticks do nothing
-    const lockRes = await client.query('SELECT pg_try_advisory_lock($1) as acquired', [ADVISORY_LOCK_ID]);
+    // Try to acquire Postgres advisory lock scoped by APP_BRAND so concurrent ticks do nothing
+    const lockRes = await client.query(
+      "SELECT pg_try_advisory_lock(hashtext('tick:' || $1)) as acquired",
+      [env.APP_BRAND]
+    );
     const acquired = lockRes.rows[0]?.acquired;
 
     if (!acquired) {
@@ -44,6 +47,7 @@ const handleTick = async (req: Request, res: Response) => {
       UPDATE campaigns
       SET status = 'running', started_at = NOW()
       WHERE status = 'scheduled' AND scheduled_at <= NOW()
+        AND ${scopeToBrand('org_id')}
     `);
 
     // 2. Convert today's planned daily_entries into campaigns
@@ -56,6 +60,7 @@ const handleTick = async (req: Request, res: Response) => {
         AND de.send_date = CURRENT_DATE
         AND de.send_time <= CURRENT_TIME
         AND de.send_time >= (CURRENT_TIME - INTERVAL '2 hours')
+        AND ${scopeToBrand('de.org_id')}
     `);
 
     for (const entry of dueEntries) {
@@ -108,6 +113,7 @@ const handleTick = async (req: Request, res: Response) => {
       SET status = 'missed'
       WHERE status = 'planned'
         AND (send_date < CURRENT_DATE OR (send_date = CURRENT_DATE AND send_time < (CURRENT_TIME - INTERVAL '2 hours')))
+        AND ${scopeToBrand('org_id')}
     `);
 
     // 4. Sweep stuck messages
@@ -126,6 +132,7 @@ const handleTick = async (req: Request, res: Response) => {
       WHERE f.status = 'failed'
         AND f.created_at >= NOW() - INTERVAL '6 hours'
         AND f.inbound_message_id IS NOT NULL
+        AND ${scopeToBrand('f.org_id')}
       GROUP BY f.id, f.org_id, f.inbound_message_id
       HAVING COUNT(f.id) < 3
       LIMIT 10
@@ -141,7 +148,9 @@ const handleTick = async (req: Request, res: Response) => {
     const THIRTY_MINUTES_MS = 30 * 60 * 1000;
     if (Date.now() - lastTemplateSyncAt > THIRTY_MINUTES_MS) {
       lastTemplateSyncAt = Date.now();
-      const { rows: activeOrgs } = await client.query(`SELECT org_id FROM whatsapp_accounts`);
+      const { rows: activeOrgs } = await client.query(
+        `SELECT wa.org_id FROM whatsapp_accounts wa WHERE ${scopeToBrand('wa.org_id')}`
+      );
       for (const org of activeOrgs) {
         await syncTemplatesForOrg(org.org_id).catch((err) =>
           logger.warn({ err: err.message, orgId: org.org_id }, 'Tick template sync warning')
@@ -153,10 +162,11 @@ const handleTick = async (req: Request, res: Response) => {
     await client.query(`
       DELETE FROM webhook_events
       WHERE received_at < (NOW() - INTERVAL '30 days')
+        AND (org_id IS NULL OR ${scopeToBrand('org_id')})
     `);
 
-    // Release advisory lock
-    await client.query('SELECT pg_advisory_unlock($1)', [ADVISORY_LOCK_ID]);
+    // Release brand-scoped advisory lock
+    await client.query("SELECT pg_advisory_unlock(hashtext('tick:' || $1))", [env.APP_BRAND]);
 
     return res.status(200).json({
       data: {
@@ -166,7 +176,7 @@ const handleTick = async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     if (client) {
-      await client.query('SELECT pg_advisory_unlock($1)', [ADVISORY_LOCK_ID]).catch(() => {});
+      await client.query("SELECT pg_advisory_unlock(hashtext('tick:' || $1))", [env.APP_BRAND]).catch(() => {});
     }
     logger.error({ err: err.message }, 'Error in /internal/tick execution');
     return res.status(500).json({ error: { code: 'INTERNAL_ERROR', message: err.message } });

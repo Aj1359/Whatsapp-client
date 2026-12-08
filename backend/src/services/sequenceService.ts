@@ -1,4 +1,5 @@
 import { pool } from '../db/pool.js';
+import { scopeToBrand } from '../db/brand.js';
 import { logger } from '../config/logger.js';
 
 /**
@@ -23,6 +24,7 @@ export async function processFollowUpSequences(): Promise<number> {
       WHERE ss.contact_id = c.id
         AND c.status = 'opted_out'
         AND ss.status = 'active'
+        AND ${scopeToBrand('c.org_id')}
     `);
 
     // 2. Exit sequences for contacts who replied after their sequence started
@@ -33,6 +35,7 @@ export async function processFollowUpSequences(): Promise<number> {
       WHERE ss.contact_id = im.contact_id
         AND im.received_at >= ss.next_run_at - INTERVAL '7 days'
         AND ss.status = 'active'
+        AND ${scopeToBrand('im.org_id')}
     `);
 
     // 3. Find due active sequence states
@@ -51,6 +54,7 @@ export async function processFollowUpSequences(): Promise<number> {
         AND s.active = true
         AND ss.next_run_at <= NOW()
         AND c.status = 'active'
+        AND ${scopeToBrand('s.org_id')}
       LIMIT 50
     `);
 
