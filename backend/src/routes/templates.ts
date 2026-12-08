@@ -186,9 +186,19 @@ router.get('/', async (req: Request, res: Response) => {
       [orgId]
     );
 
+    const enrichedRows = rows.map((row: any) => {
+      const comps = Array.isArray(row.components) ? row.components : [];
+      const headerComp = comps.find((c: any) => c.type === 'HEADER');
+      const headerUrl = headerComp?.example?.header_handle?.[0] || null;
+      return {
+        ...row,
+        header_url: headerUrl,
+      };
+    });
+
     return res.json({
-      data: rows,
-      total: rows.length,
+      data: enrichedRows,
+      total: enrichedRows.length,
     });
   } catch (err: any) {
     return res.status(500).json({
