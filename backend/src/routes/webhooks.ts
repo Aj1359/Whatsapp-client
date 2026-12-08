@@ -42,6 +42,7 @@ router.post('/whatsapp', async (req: Request, res: Response) => {
   }
 
   let orgId: string | null = null;
+  let orgBrand: string | null = null;
   let customAppSecret: string | null = null;
 
   let client;
@@ -49,11 +50,15 @@ router.post('/whatsapp', async (req: Request, res: Response) => {
     client = await pool.connect();
     if (phoneNumberId) {
       const { rows } = await client.query(
-        `SELECT org_id, app_secret_encrypted FROM whatsapp_accounts WHERE phone_number_id = $1`,
+        `SELECT wa.org_id, wa.app_secret_encrypted, o.brand
+         FROM whatsapp_accounts wa
+         JOIN organizations o ON wa.org_id = o.id
+         WHERE wa.phone_number_id = $1`,
         [phoneNumberId]
       );
       if (rows.length > 0) {
         orgId = rows[0].org_id;
+        orgBrand = rows[0].brand;
         if (rows[0].app_secret_encrypted) {
           try {
             customAppSecret = decryptToken(rows[0].app_secret_encrypted, env.ENCRYPTION_KEY);
@@ -67,6 +72,15 @@ router.post('/whatsapp', async (req: Request, res: Response) => {
     logger.warn({ err: err.message }, 'Failed looking up whatsapp account for webhook phone');
   } finally {
     if (client) client.release();
+  }
+
+  // If phone belongs to another brand (e.g., growthflow) or is unknown, return 200 and write nothing
+  if (!orgId || orgBrand !== env.APP_BRAND) {
+    logger.warn(
+      { phone: phoneNumberId ? maskPhoneNumber(phoneNumberId) : null, brand: orgBrand, expectedBrand: env.APP_BRAND },
+      'Webhook received for another brand or unknown number; storing nothing and returning 200'
+    );
+    return res.status(200).send('EVENT_RECEIVED');
   }
 
   // Verify HMAC-SHA256 signature using org app secret or global META_APP_SECRET
@@ -124,8 +138,9 @@ router.post('/whatsapp', async (req: Request, res: Response) => {
               const ts = statusObj.timestamp ? new Date(parseInt(statusObj.timestamp, 10) * 1000) : new Date();
 
               if (status === 'failed') {
-                const errCode = String(statusObj.errors?.[0]?.code || 'UNKNOWN');
-                const errMsg = String(statusObj.errors?.[0]?.title || statusObj.errors?.[0]?.message || 'Message failed');
+                const errObj = statusObj.errors?.[0];
+                const errCode = String(errObj?.code || 'UNKNOWN');
+                const errMsg = String(errObj?.error_data?.details || errObj?.title || errObj?.message || 'Message failed');
 
                 // 'failed' always wins
                 await dbClient.query(
@@ -219,17 +234,17 @@ router.post('/whatsapp', async (req: Request, res: Response) => {
               } else if (msg.interactive?.list_reply?.title) {
                 bodyText = msg.interactive.list_reply.title;
               } else if (msg.image) {
-                bodyText = '[image]';
-                mediaJson = msg.image;
+                bodyText = msg.image.caption || '[image]';
+                mediaJson = { type: 'image', ...msg.image };
               } else if (msg.video) {
-                bodyText = '[video]';
-                mediaJson = msg.video;
+                bodyText = msg.video.caption || '[video]';
+                mediaJson = { type: 'video', ...msg.video };
               } else if (msg.document) {
-                bodyText = '[document]';
-                mediaJson = msg.document;
+                bodyText = msg.document.caption || msg.document.filename || '[document]';
+                mediaJson = { type: 'document', ...msg.document };
               } else if (msg.audio) {
                 bodyText = '[audio]';
-                mediaJson = msg.audio;
+                mediaJson = { type: 'audio', ...msg.audio };
               } else {
                 bodyText = `[${msg.type || 'unknown'}]`;
               }
@@ -242,17 +257,13 @@ router.post('/whatsapp', async (req: Request, res: Response) => {
                 continue;
               }
 
-              // 1. Upsert contact if unknown
-              const contactName = value.contacts?.find((c: any) => c.wa_id === msg.from)?.profile?.name || fromE164;
-              const contactRes = await dbClient.query(
-                `INSERT INTO contacts (org_id, name, whatsapp_e164, status, opt_in_confirmed_at, opt_in_source)
-                 VALUES ($1, $2, $3, 'active', NOW(), 'inbound_message')
-                 ON CONFLICT (org_id, whatsapp_e164) DO UPDATE SET
-                   updated_at = NOW()
-                 RETURNING id`,
-                [orgId, contactName, fromE164]
+              // 1. Lookup existing contact without auto-creating permanent contact rows
+              const senderProfileName = value.contacts?.find((c: any) => c.wa_id === msg.from)?.profile?.name || null;
+              const { rows: existingContacts } = await dbClient.query(
+                `SELECT id FROM contacts WHERE org_id = $1 AND whatsapp_e164 = $2 LIMIT 1`,
+                [orgId, fromE164]
               );
-              const contactId = contactRes.rows[0]?.id || null;
+              const contactId = existingContacts[0]?.id || null;
 
               // 2. Link to latest message sent to this contact
               let matchedMessageId: number | null = null;
@@ -270,18 +281,19 @@ router.post('/whatsapp', async (req: Request, res: Response) => {
                 }
               }
 
-              // 3. Insert inbound message (deduplicated by wa_message_id)
+              // 3. Insert inbound message (deduplicated by wa_message_id), keeping contact_id NULL if unsaved
               const insertInbound = await dbClient.query(
                 `INSERT INTO inbound_messages (
-                   org_id, contact_id, from_e164, wa_message_id, body, media, is_stop, handled,
+                   org_id, contact_id, from_e164, from_name, wa_message_id, body, media, is_stop, handled,
                    matched_message_id, matched_campaign_id, received_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, false, $8, $9, $10)
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false, $9, $10, $11)
                  ON CONFLICT (wa_message_id) DO NOTHING
                  RETURNING id`,
                 [
                   orgId,
                   contactId,
                   fromE164,
+                  senderProfileName,
                   msg.id,
                   bodyText,
                   mediaJson ? JSON.stringify(mediaJson) : null,

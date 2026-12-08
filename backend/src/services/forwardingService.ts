@@ -36,7 +36,7 @@ export async function forwardInbound(orgId: string, inboundMessageId: number): P
 
     // 2. Fetch the inbound message details
     const { rows: inRows } = await client.query(
-      `SELECT im.id, im.from_e164, im.body, c.name as contact_name
+      `SELECT im.id, im.from_e164, im.from_name, im.body, c.name as contact_name
        FROM inbound_messages im
        LEFT JOIN contacts c ON im.contact_id = c.id
        WHERE im.id = $1 AND im.org_id = $2`,
@@ -67,7 +67,7 @@ export async function forwardInbound(orgId: string, inboundMessageId: number): P
       .trim()
       .slice(0, 900);
 
-    const customerName = msg.contact_name || msg.from_e164;
+    const customerName = msg.contact_name || msg.from_name || msg.from_e164;
     const customerPhone = msg.from_e164;
 
     if (acc.forward_template_name) {
