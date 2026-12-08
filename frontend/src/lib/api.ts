@@ -103,6 +103,8 @@ export const api = {
     },
     create: (formData: FormData) =>
       request<any>('/api/campaigns', { method: 'POST', body: formData }, true),
+    testSend: (formData: FormData) =>
+      request<any>('/api/campaigns/test-send', { method: 'POST', body: formData }, true),
     pause: (id: string | number) => request<any>(`/api/campaigns/${id}/pause`, { method: 'POST' }),
     resume: (id: string | number) => request<any>(`/api/campaigns/${id}/resume`, { method: 'POST' }),
     cancel: (id: string | number) => request<any>(`/api/campaigns/${id}/cancel`, { method: 'POST' }),
@@ -138,12 +140,15 @@ export const api = {
         false,
         true
       ),
-    create: (data: { name: string; phone: string; email?: string; consent_confirmed: boolean; opt_in_source?: string; list_ids?: number[] }) =>
+    create: (data: { name: string; phone: string; email?: string; tags?: string[]; consent_confirmed: boolean; opt_in_source?: string; list_ids?: number[] }) =>
       request<any>('/api/contacts', { method: 'POST', body: JSON.stringify(data) }),
+    update: (id: string | number, data: { name: string; phone: string; email?: string | null; tags?: string[] }) =>
+      request<any>(`/api/contacts/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
     import: (formData: FormData) =>
       request<any>('/api/contacts/import', { method: 'POST', body: formData }, true),
     optOut: (id: string | number) => request<any>(`/api/contacts/${id}/opt-out`, { method: 'POST' }),
     delete: (id: string | number) => request<any>(`/api/contacts/${id}`, { method: 'DELETE' }),
+    clearAll: () => request<any>('/api/contacts/clear-all', { method: 'DELETE' }),
     lists: () => request<any[]>('/api/contacts/lists/all'),
     createList: (name: string) =>
       request<any>('/api/contacts/lists', { method: 'POST', body: JSON.stringify({ name }) }),
@@ -152,6 +157,12 @@ export const api = {
   // ── Replies ─────────────────────────────────────────────────────────────────
   replies: {
     list: () => request<any[]>('/api/replies'),
+    getThread: (threadKey: string) =>
+      request<any>(`/api/replies/${encodeURIComponent(threadKey)}`),
+    saveContact: (data: { phone: string; name: string; email?: string }) =>
+      request<any>('/api/replies/save-contact', { method: 'POST', body: JSON.stringify(data) }),
+    markThreadHandled: (threadKey: string) =>
+      request<any>(`/api/replies/thread/${encodeURIComponent(threadKey)}/handled`, { method: 'POST' }),
     send: (data: { to: string; text: string; contact_id?: number }) =>
       request<any>('/api/replies/send', { method: 'POST', body: JSON.stringify(data) }),
   },

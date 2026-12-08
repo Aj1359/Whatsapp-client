@@ -3,6 +3,7 @@ import { verifyMetaSignature, verifyWebhookChallenge, isStopReply } from '../src
 import { normalisePhoneNumber, maskPhoneNumber } from '../src/lib/phone.js';
 import { encryptToken, decryptToken } from '../src/lib/crypto.js';
 import { classifyMetaError } from '../src/whatsapp/errors.js';
+import { scopeToBrand } from '../src/db/brand.js';
 import { createHmac } from 'crypto';
 
 describe('Stage 10: ReachFlow V2 Security, Webhook & Integrity Test Suite', () => {
@@ -118,6 +119,21 @@ describe('Stage 10: ReachFlow V2 Security, Webhook & Integrity Test Suite', () =
       const notOnWa = classifyMetaError(131026);
       expect(notOnWa.isRetryable).toBe(false);
       expect(notOnWa.isCampaignFatal).toBe(false);
+    });
+  });
+
+  describe('6. Multi-Brand SQL Scoping Helper', () => {
+    it('scopes org_id subqueries and organization aliases strictly to allowed brands', () => {
+      expect(scopeToBrand('org_id', 'reachflow')).toBe(
+        "org_id IN (SELECT id FROM organizations WHERE brand = 'reachflow')"
+      );
+      expect(scopeToBrand('de.org_id', 'growthflow')).toBe(
+        "de.org_id IN (SELECT id FROM organizations WHERE brand = 'growthflow')"
+      );
+      expect(scopeToBrand('o', 'reachflow')).toBe("o.brand = 'reachflow'");
+      expect(scopeToBrand('organizations', 'growthflow')).toBe("organizations.brand = 'growthflow'");
+      // Unknown brand falls back safely to reachflow
+      expect(scopeToBrand('o', 'malicious; DROP TABLE organizations')).toBe("o.brand = 'reachflow'");
     });
   });
 });

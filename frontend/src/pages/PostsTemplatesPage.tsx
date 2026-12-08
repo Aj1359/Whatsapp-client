@@ -38,6 +38,24 @@ interface MetaTemplate {
   components?: any[];
 }
 
+function getCustomTemplateImages(): Record<string, string> {
+  try {
+    return JSON.parse(localStorage.getItem('reachflow-custom-template-images') || '{}');
+  } catch {
+    return {};
+  }
+}
+
+function saveCustomTemplateImage(templateName: string, url: string | null) {
+  const cur = getCustomTemplateImages();
+  if (url && url.trim()) {
+    cur[templateName] = url.trim();
+  } else {
+    delete cur[templateName];
+  }
+  localStorage.setItem('reachflow-custom-template-images', JSON.stringify(cur));
+}
+
 function formatTemplate(t: any, existingTemplates: MetaTemplate[] = []): MetaTemplate {
   let bodyText = '';
   const bodyComp = (t.components || []).find((c: any) => c.type === 'BODY');
@@ -51,6 +69,8 @@ function formatTemplate(t: any, existingTemplates: MetaTemplate[] = []): MetaTem
   else if (headerFormat === 'image') headerType = 'image';
   else if (headerFormat === 'text') headerType = 'text';
 
+  const customImages = getCustomTemplateImages();
+  const metaSyncedHandle = headerComp?.example?.header_handle?.[0] || t.header_url || undefined;
   const existing = existingTemplates.find((cur) => cur.name === t.name);
   const normalizedStatus = (t.status || 'APPROVED').toUpperCase();
 
@@ -62,7 +82,7 @@ function formatTemplate(t: any, existingTemplates: MetaTemplate[] = []): MetaTem
     status: normalizedStatus,
     body: bodyText || t.body || `Meta template: ${t.name}`,
     header_type: headerType,
-    header_url: existing?.header_url || t.header_url || (headerType === 'image' ? 'https://images.unsplash.com/photo-1579208575657-c595a05383b7?w=800' : undefined),
+    header_url: customImages[t.name] || metaSyncedHandle || existing?.header_url,
     components: t.components || [],
   };
 }
@@ -330,7 +350,8 @@ export default function PostsTemplatesPage() {
                           <img
                             src={t.header_url}
                             alt="Header"
-                            className="w-full h-24 object-cover rounded border"
+                            referrerPolicy="no-referrer"
+                            className="w-full h-24 object-cover rounded border bg-white"
                           />
                         ) : (
                           <div className="h-16 bg-gray-200 rounded flex items-center justify-center text-gray-500 text-[11px]">
@@ -451,14 +472,22 @@ export default function PostsTemplatesPage() {
         />
       )}
 
-      {/* Test Send Modal (1 Recipient) */}
+      {/* Test Send Modal (1-10 Recipients) */}
       {showTestModal && selectedTemplate && (
         <TestSendModal
           template={selectedTemplate}
           onClose={() => setShowTestModal(false)}
           onSent={(res) => {
             setShowTestModal(false);
-            showToast(`Test message sent successfully! WA ID: ${res.wa_message_id || 'OK'}`);
+            const ok = res?.sent ?? 0;
+            const total = res?.total ?? 1;
+            const firstId = res?.results?.find((r: any) => r.success)?.wa_message_id;
+            if (ok > 0) {
+              showToast(`Test sent (${ok}/${total})! WA ID: ${firstId || 'OK'}`);
+            } else {
+              const firstErr = res?.results?.[0]?.error || 'Failed to send test message';
+              showToast(`Test send failed: ${firstErr}`, 'error');
+            }
           }}
         />
       )}
@@ -502,12 +531,16 @@ export default function PostsTemplatesPage() {
           template={editImageTemplate}
           onClose={() => setEditImageTemplate(null)}
           onSaved={(newUrl) => {
+            saveCustomTemplateImage(editImageTemplate.name, newUrl || null);
+            const headerComp = (editImageTemplate.components || []).find((c: any) => c.type === 'HEADER');
+            const fallbackMetaUrl = headerComp?.example?.header_handle?.[0] || undefined;
+            const effectiveUrl = newUrl || fallbackMetaUrl;
             const updated = templates.map((tmpl) =>
-              tmpl.name === editImageTemplate.name ? { ...tmpl, header_url: newUrl || undefined } : tmpl
+              tmpl.name === editImageTemplate.name ? { ...tmpl, header_url: effectiveUrl } : tmpl
             );
             handleSaveTemplates(updated);
             if (selectedTemplate?.name === editImageTemplate.name) {
-              setSelectedTemplate({ ...selectedTemplate, header_url: newUrl || undefined });
+              setSelectedTemplate({ ...selectedTemplate, header_url: effectiveUrl });
             }
             setEditImageTemplate(null);
             showToast(`Updated picture for template "${editImageTemplate.name}"!`);
@@ -637,7 +670,7 @@ function ConnectTemplateModal({
   );
 }
 
-// ── Test Send Modal (1 Number) ───────────────────────────────────────────────
+// ── Test Send Modal (1-10 Numbers Direct Send) ───────────────────────────────
 function TestSendModal({
   template,
   onClose,
@@ -649,7 +682,9 @@ function TestSendModal({
 }) {
   const metaCreds = JSON.parse(localStorage.getItem('reachflow-active-wa') || '{}');
   const [phone, setPhone] = useState(metaCreds.displayPhone || '');
-  const [customerName, setCustomerName] = useState(metaCreds.verifiedName || '');
+  const [customerName, setCustomerName] = useState(metaCreds.verifiedName || 'Customer');
+  const [headerImageUrl, setHeaderImageUrl] = useState(template.header_url || '');
+  const [headerFile, setHeaderFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -660,43 +695,33 @@ function TestSendModal({
     setLoading(true);
     setError(null);
 
-    const components: any[] = [];
-    const hasHeader = template.header_type === 'image' || Boolean(template.header_url);
-    if (hasHeader) {
-      components.push({
-        type: 'header',
-        parameters: [
-          {
-            type: 'image',
-            image: {
-              link: template.header_url || 'https://images.unsplash.com/photo-1579208575657-c595a05383b7?w=800',
-            },
-          },
-        ],
-      });
-    }
-
-    const hasBodyVar = /\{\{\d+\}\}/.test(template.body || '');
-    if (hasBodyVar && customerName.trim()) {
-      components.push({
-        type: 'body',
-        parameters: [{ type: 'text', text: customerName.trim() }],
-      });
-    }
-
     try {
-      // Create campaign for test send
       const fd = new FormData();
-      fd.append('name', `Test - ${template.name}`);
       fd.append('template_id', String((template as any).id || 1));
-      const res = await api.campaigns.create(fd);
-      onSent(res);
+      fd.append('phones', phone.trim());
+      fd.append('customer_name', customerName.trim() || 'Customer');
+      if (headerFile) {
+        fd.append('file', headerFile);
+      } else if (headerImageUrl.trim()) {
+        fd.append('header_image_url', headerImageUrl.trim());
+      }
+
+      const res = await api.campaigns.testSend(fd);
+      const data = (res as any)?.data ?? res;
+      if (data?.sent === 0 && data?.results?.[0]?.error) {
+        setError(data.results[0].error);
+        return;
+      }
+      onSent(data);
     } catch (err: any) {
       setError(err.message || 'Failed to dispatch test message');
     } finally {
       setLoading(false);
     }
   };
+
+  const hasMediaHeader =
+    template.header_type === 'image' || template.header_type === 'video' || template.header_type === 'document';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
@@ -715,7 +740,7 @@ function TestSendModal({
           <div className="p-3 bg-amber-50 border border-amber-300 rounded-lg text-amber-900 text-xs flex items-center gap-2">
             <Clock size={16} className="shrink-0 text-amber-600" />
             <div>
-              <strong>Pending Meta Approval:</strong> Meta has not approved &ldquo;{template.name}&rdquo; yet. In WhatsApp Cloud API, sending is blocked until Meta changes status to APPROVED. You can use <strong>hello_world</strong> to test right now!
+              <strong>Pending Meta Approval:</strong> Meta has not approved &ldquo;{template.name}&rdquo; yet. Sending is blocked until Meta marks it APPROVED.
             </div>
           </div>
         )}
@@ -729,13 +754,13 @@ function TestSendModal({
 
         <form onSubmit={handleSend} className="space-y-3.5 text-xs">
           <div>
-            <label className="label">Send Test To Mobile Number *</label>
+            <label className="label">Send Test To Mobile Number(s) *</label>
             <input
               type="text"
               className="input font-mono font-bold"
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
-              placeholder="+919876543210"
+              placeholder="+919876543210 (comma-separated for multiple)"
               required
             />
           </div>
@@ -751,15 +776,54 @@ function TestSendModal({
             />
           </div>
 
+          {hasMediaHeader && (
+            <div className="space-y-2 p-3 bg-gray-50 border rounded-lg">
+              <label className="label mb-0">Template Header Media (Synced from Meta)</label>
+              {template.header_type === 'image' && (headerFile ? (
+                <p className="text-[11px] font-semibold text-emerald-700">Selected upload: {headerFile.name}</p>
+              ) : headerImageUrl ? (
+                <img
+                  src={headerImageUrl}
+                  alt="Synced header preview"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-24 object-cover rounded border bg-white"
+                />
+              ) : null)}
+              <input
+                type="url"
+                className="input text-[11px] font-mono"
+                placeholder="Meta image URL or custom .jpg / .png link"
+                value={headerImageUrl}
+                onChange={(e) => setHeaderImageUrl(e.target.value)}
+              />
+              <input
+                type="file"
+                accept={
+                  template.header_type === 'video'
+                    ? 'video/mp4'
+                    : template.header_type === 'document'
+                    ? 'application/pdf'
+                    : 'image/jpeg,image/png'
+                }
+                onChange={(e) => setHeaderFile(e.target.files?.[0] || null)}
+                className="text-[11px] text-gray-600"
+              />
+            </div>
+          )}
+
           <div className="p-2.5 bg-gray-50 border rounded-lg text-[11px] text-gray-600">
-            This will trigger a real WhatsApp Cloud API request to verify template acceptance on Meta's servers.
+            Uploads the template media directly to Meta Media API and dispatches only to the number(s) entered above.
           </div>
 
           <div className="pt-2 flex justify-end gap-2 border-t">
             <button type="button" onClick={onClose} className="btn-secondary text-xs">
               Cancel
             </button>
-            <button type="submit" disabled={loading} className="btn-primary text-xs flex items-center gap-1.5">
+            <button
+              type="submit"
+              disabled={loading || template.status?.toUpperCase() !== 'APPROVED'}
+              className="btn-primary text-xs flex items-center gap-1.5"
+            >
               {loading ? 'Sending...' : 'Send Test Now'}
             </button>
           </div>
@@ -785,6 +849,7 @@ function BroadcastModal({
 }) {
   const [loading, setLoading] = useState(false);
   const [headerImageUrl, setHeaderImageUrl] = useState(template.header_url || '');
+  const [headerFile, setHeaderFile] = useState<File | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Search, filter tabs & pagination limit
@@ -890,6 +955,13 @@ function BroadcastModal({
       return;
     }
 
+    if (
+      selectedIds.size > 20 &&
+      !window.confirm(`Send this broadcast to ${selectedIds.size} selected contacts?`)
+    ) {
+      return;
+    }
+
     setLoading(true);
     setError(null);
 
@@ -901,8 +973,14 @@ function BroadcastModal({
       // Pass only the chosen recipient contact IDs
       fd.append('contact_ids', JSON.stringify(Array.from(selectedIds)));
 
-      if (headerImageUrl && template.header_type === 'image') {
-        fd.append('header_image_url', headerImageUrl);
+      const hasMediaHeader =
+        template.header_type === 'image' || template.header_type === 'video' || template.header_type === 'document';
+      if (hasMediaHeader) {
+        if (headerFile) {
+          fd.append('file', headerFile);
+        } else if (headerImageUrl.trim()) {
+          fd.append('header_image_url', headerImageUrl.trim());
+        }
       }
 
       const res = await api.campaigns.create(fd);
@@ -1146,18 +1224,30 @@ function BroadcastModal({
           </div>
         </div>
 
-        {template.header_type === 'image' && (
-          <div className="shrink-0">
-            <label className="label">Custom Header Image URL (Optional)</label>
+        {(template.header_type === 'image' || template.header_type === 'video' || template.header_type === 'document') && (
+          <div className="shrink-0 space-y-1.5">
+            <label className="label">Header Media (Synced from Meta or Custom)</label>
             <input
               type="url"
               className="input text-xs font-mono"
-              placeholder="https://your-domain.com/banner.jpg"
+              placeholder="Meta synced media URL or https://your-domain.com/banner.jpg"
               value={headerImageUrl}
               onChange={(e) => setHeaderImageUrl(e.target.value)}
             />
-            <p className="text-[10px] text-gray-400 mt-0.5">
-              Paste any public image link you wish to attach to this template broadcast.
+            <input
+              type="file"
+              accept={
+                template.header_type === 'video'
+                  ? 'video/mp4'
+                  : template.header_type === 'document'
+                  ? 'application/pdf'
+                  : 'image/jpeg,image/png'
+              }
+              onChange={(e) => setHeaderFile(e.target.files?.[0] || null)}
+              className="text-[11px] text-gray-600"
+            />
+            <p className="text-[10px] text-gray-400">
+              Automatically uploaded to Meta Media API so it sends directly inside your message.
             </p>
           </div>
         )}

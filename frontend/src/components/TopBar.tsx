@@ -1,11 +1,55 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { Building2, Wifi, Send, User, Smartphone, AlertTriangle, ShieldCheck } from 'lucide-react';
+import { api } from '../lib/api';
+import { Building2, User, Smartphone, AlertTriangle, Bell, MessageSquare, Image as ImageIcon } from 'lucide-react';
 import { WhatsAppSetupModal } from './WhatsAppSetupModal';
 
 export function TopBar() {
   const { currentOrg, user, whatsAppStatus, updateWhatsAppStatusLocally } = useAuth();
+  const navigate = useNavigate();
   const [showSetupModal, setShowSetupModal] = useState(false);
+  const [unreadInquiries, setUnreadInquiries] = useState<any[]>([]);
+  const [showNotifDropdown, setShowNotifDropdown] = useState(false);
+  const dropdownRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let active = true;
+
+    const loadUnread = async () => {
+      try {
+        const res = await api.replies.list();
+        const rows = Array.isArray(res) ? res : (res as any)?.data ?? [];
+        if (active) {
+          // Notifications keep every individual unread inquiry separate (e.g., 3 messages = 3 notifications)
+          setUnreadInquiries(rows.filter((r: any) => !r.handled));
+        }
+      } catch {}
+    };
+
+    loadUnread();
+    const timer = setInterval(loadUnread, 15000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [currentOrg?.id]);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        setShowNotifDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
+
+  const handleNotificationClick = (inq: any) => {
+    const threadKey = inq.contact_id ? String(inq.contact_id) : `unreg:${inq.from_e164}`;
+    setShowNotifDropdown(false);
+    navigate(`/replies?thread=${encodeURIComponent(threadKey)}`);
+  };
 
   return (
     <>
@@ -47,7 +91,73 @@ export function TopBar() {
           )}
         </div>
 
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-3">
+          {/* Inquiry Notification Bell (counts each inquiry individually) */}
+          <div className="relative" ref={dropdownRef}>
+            <button
+              type="button"
+              onClick={() => setShowNotifDropdown((o) => !o)}
+              className="relative p-2 text-gray-600 hover:text-gray-900 hover:bg-gray-100 rounded-lg transition"
+              title="Customer Inquiry Notifications"
+            >
+              <Bell size={18} />
+              {unreadInquiries.length > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center shadow">
+                  {unreadInquiries.length > 99 ? '99+' : unreadInquiries.length}
+                </span>
+              )}
+            </button>
+
+            {showNotifDropdown && (
+              <div className="absolute right-0 mt-2 w-80 bg-white border border-gray-200 rounded-xl shadow-2xl z-50 overflow-hidden">
+                <div className="px-4 py-2.5 border-b border-gray-100 flex items-center justify-between bg-gray-50">
+                  <span className="text-xs font-bold text-gray-800">
+                    Unread Inquiries ({unreadInquiries.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowNotifDropdown(false);
+                      navigate('/replies');
+                    }}
+                    className="text-[11px] font-semibold text-emerald-700 hover:underline"
+                  >
+                    Open Inbox &rarr;
+                  </button>
+                </div>
+
+                <div className="max-h-80 overflow-y-auto divide-y divide-gray-100">
+                  {unreadInquiries.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-gray-400">
+                      No new unread customer inquiries.
+                    </div>
+                  ) : (
+                    unreadInquiries.slice(0, 20).map((inq) => (
+                      <div
+                        key={inq.id}
+                        onClick={() => handleNotificationClick(inq)}
+                        className="p-3 hover:bg-emerald-50/60 cursor-pointer transition space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-gray-900 truncate">
+                            {inq.display_name || inq.contact_name || inq.from_name || inq.from_e164}
+                          </span>
+                          <span className="text-[10px] text-gray-400 font-mono shrink-0">
+                            {new Date(inq.received_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-gray-600 line-clamp-2 flex items-center gap-1">
+                          {inq.media ? <ImageIcon size={11} className="text-emerald-700 shrink-0" /> : <MessageSquare size={11} className="text-gray-400 shrink-0" />}
+                          <span className="truncate">{inq.body || '[attachment]'}</span>
+                        </p>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="flex items-center gap-2 text-sm text-gray-700 pl-2">
             <div className="w-7 h-7 rounded-full bg-whatsapp-teal/10 text-whatsapp-teal flex items-center justify-center font-bold text-xs">
               <User size={14} />
