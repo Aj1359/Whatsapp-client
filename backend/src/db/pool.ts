@@ -7,7 +7,8 @@ const { Pool } = pg;
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false },
-  max: 20,
+  max: 5,
+  application_name: 'reachflow-backend',
   idleTimeoutMillis: 30000,
   connectionTimeoutMillis: 5000,
 });
