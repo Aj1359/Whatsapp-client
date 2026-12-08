@@ -68,27 +68,43 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     return;
   }
 
-  // Load user's organization memberships from DB
+  // Load user's organization memberships joined with brand from DB
   let client;
   try {
     client = await pool.connect();
-    let { rows: memberships } = await client.query(
-      `SELECT org_id, role FROM memberships WHERE user_id = $1`,
+    let { rows: allMemberships } = await client.query(
+      `SELECT m.org_id, m.role, o.brand
+       FROM memberships m
+       JOIN organizations o ON m.org_id = o.id
+       WHERE m.user_id = $1`,
       [userId]
     );
 
-    if (!memberships || memberships.length === 0) {
-      // Auto-provision default organization and owner membership for authenticated Supabase user
+    if (!allMemberships || allMemberships.length === 0) {
+      // Auto-provision default organization with APP_BRAND on first authenticated login
       const orgName = email ? `${email.split('@')[0]}'s Workspace` : 'My Workspace';
       await client.query(
-        `INSERT INTO organizations (id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
-        [userId, orgName]
+        `INSERT INTO organizations (id, name, brand) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING`,
+        [userId, orgName, env.APP_BRAND]
       );
       await client.query(
         `INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $1, 'owner') ON CONFLICT DO NOTHING`,
         [userId]
       );
-      memberships = [{ org_id: userId, role: 'owner' }];
+      allMemberships = [{ org_id: userId, role: 'owner', brand: env.APP_BRAND }];
+    }
+
+    // Filter memberships strictly by APP_BRAND ('reachflow')
+    const memberships = allMemberships.filter((m) => m.brand === env.APP_BRAND);
+
+    if (memberships.length === 0) {
+      res.status(403).json({
+        error: {
+          code: 'WRONG_APP',
+          message: 'This account is not registered for this app.',
+        },
+      });
+      return;
     }
 
     const requestedOrgId = req.headers['x-org-id'] as string | undefined;
