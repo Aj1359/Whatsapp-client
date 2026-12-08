@@ -95,6 +95,118 @@ export class WhatsAppClient {
   }
 
   /**
+   * 3b. getMediaUrl & downloadMedia
+   * Fetches temporary authenticated Meta media URL and downloads bytes.
+   */
+  async getMediaUrl(mediaId: string, token: string): Promise<{ url: string; mime_type?: string }> {
+    const url = `${this.base}/${mediaId}`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data: any = await res.json();
+    if (!res.ok || !data?.url) {
+      throw new Error(data?.error?.message || 'Failed to resolve Meta media URL');
+    }
+    return { url: data.url as string, mime_type: data.mime_type as string | undefined };
+  }
+
+  async downloadMedia(mediaUrl: string, token: string): Promise<{ buffer: Buffer; contentType: string }> {
+    const res = await fetch(mediaUrl, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      throw new Error(`Failed downloading Meta media (${res.status})`);
+    }
+    const contentType = res.headers.get('content-type') || 'application/octet-stream';
+    const buffer = Buffer.from(await res.arrayBuffer());
+    return { buffer, contentType };
+  }
+
+  /**
+   * 3c. uploadMediaFromUrl
+   * Downloads an external or Meta sample URL, validates magic bytes (JPG/PNG/MP4/PDF),
+   * rejects HTML/WebP/GIF upfront, and uploads to Meta Media API to return a numeric media_id.
+   */
+  async uploadMediaFromUrl(
+    phoneNumberId: string,
+    token: string,
+    rawUrl: string,
+    expectedType: 'image' | 'video' | 'document' = 'image'
+  ): Promise<{ mediaId: string; mimeType: string }> {
+    let resolvedUrl = rawUrl.trim();
+
+    if (resolvedUrl.includes('drive.google.com') || resolvedUrl.includes('docs.google.com')) {
+      const m = resolvedUrl.match(/\/d\/([a-zA-Z0-9_-]+)/) || resolvedUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+      if (m?.[1]) {
+        resolvedUrl = `https://drive.google.com/uc?export=download&id=${m[1]}`;
+      }
+    } else if (resolvedUrl.includes('images.unsplash.com') && !resolvedUrl.includes('fm=')) {
+      resolvedUrl += (resolvedUrl.includes('?') ? '&' : '?') + 'fm=jpg';
+    }
+
+    const res = await fetch(resolvedUrl, {
+      method: 'GET',
+      headers: {
+        Accept: 'image/jpeg,image/png,video/mp4,application/pdf,*/*',
+        'User-Agent': 'ReachFlow-MediaFetcher/1.0',
+      },
+    });
+
+    if (!res.ok) {
+      throw new Error(`Could not fetch header media URL (HTTP ${res.status})`);
+    }
+
+    const headerType = (res.headers.get('content-type') || '').toLowerCase().split(';')[0].trim();
+    const buffer = Buffer.from(await res.arrayBuffer());
+    if (buffer.length < 16) {
+      throw new Error('Header media URL returned an empty or invalid file');
+    }
+
+    const headAscii = buffer.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+    const isHtml = headerType === 'text/html' || headAscii.startsWith('<!doctype') || headAscii.startsWith('<html');
+    const isWebp =
+      headerType === 'image/webp' ||
+      (buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP');
+    const isGif = headerType === 'image/gif' || buffer.subarray(0, 4).toString('ascii') === 'GIF8';
+
+    if (isHtml || isWebp || isGif) {
+      throw new Error(
+        `Unsupported media format (${isHtml ? 'HTML webpage' : isWebp ? 'WebP' : 'GIF'}). WhatsApp Cloud API requires a direct JPG, PNG, MP4, or PDF file.`
+      );
+    }
+
+    let finalMime = headerType;
+    let filename = 'media.bin';
+
+    const isPng = buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+    const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    const isPdf = buffer.subarray(0, 4).toString('ascii') === '%PDF';
+    const isMp4 = buffer.subarray(4, 8).toString('ascii') === 'ftyp';
+
+    if (isPng || headerType === 'image/png') {
+      finalMime = 'image/png';
+      filename = 'header.png';
+    } else if (isJpeg || headerType === 'image/jpeg' || headerType === 'image/jpg') {
+      finalMime = 'image/jpeg';
+      filename = 'header.jpg';
+    } else if (isPdf || headerType === 'application/pdf') {
+      finalMime = 'application/pdf';
+      filename = 'document.pdf';
+    } else if (isMp4 || headerType === 'video/mp4') {
+      finalMime = 'video/mp4';
+      filename = 'header.mp4';
+    } else {
+      finalMime = expectedType === 'video' ? 'video/mp4' : expectedType === 'document' ? 'application/pdf' : 'image/jpeg';
+      filename = expectedType === 'video' ? 'header.mp4' : expectedType === 'document' ? 'document.pdf' : 'header.jpg';
+    }
+
+    const uploaded = await this.uploadMedia(phoneNumberId, token, buffer, finalMime, filename);
+    return { mediaId: uploaded.mediaId, mimeType: finalMime };
+  }
+
+  /**
    * 4. uploadTemplateSample
    * POST /{app-id}/uploads?file_length=&file_type=&file_name= -> upload ID
    * POST /{upload-id} with header Authorization: OAuth <token>, file_offset: 0 -> returns handle h
@@ -243,7 +355,7 @@ export class WhatsAppClient {
         success: false,
         error: {
           code,
-          message: data?.error?.message || classified.message,
+          message: data?.error?.error_data?.details || data?.error?.message || classified.message,
           severity: classified.severity,
           isRetryable: classified.isRetryable,
           isCampaignFatal: classified.isCampaignFatal,

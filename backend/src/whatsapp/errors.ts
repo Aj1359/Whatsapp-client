@@ -10,15 +10,19 @@ export const RETRYABLE_CODES = new Set([
 
 export const CAMPAIGN_FATAL_CODES = new Set([
   190,    // Access token expired or invalid
+  131042, // Business eligibility payment issue
   131048, // Spam rate limit reached
+  131053, // Media upload / compatibility error
+  132000, // Template does not exist
+  132012, // Template component format invalid
+  132015, // Template paused
+  132016, // Template disabled
 ]);
 
 export const PERMANENT_FAILURE_CODES = new Set([
   131026, // Message undeliverable or not registered on WhatsApp
   131049, // Meta chose not to deliver a marketing message (frequency cap / user fatigue)
-  132000, // Template does not exist
-  132001, // Template parameter count mismatch
-  132012, // Template component format invalid
+  132001, // Template parameter count mismatch or language mismatch
   // TODO: Confirm any regional WhatsApp Cloud API error codes against Meta developer changelog
 ]);
 
