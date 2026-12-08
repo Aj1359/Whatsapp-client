@@ -19,6 +19,7 @@ import {
   Trash2,
   FileSpreadsheet,
   FileText,
+  Pencil,
 } from 'lucide-react';
 
 export default function CustomersPage() {
@@ -30,6 +31,7 @@ export default function CustomersPage() {
   const [totalCount, setTotalCount] = useState(0);
   const [loading, setLoading] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [editingContact, setEditingContact] = useState<any | null>(null);
   const [showImportModal, setShowImportModal] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -71,15 +73,34 @@ export default function CustomersPage() {
     const name = c.name || c.display_name || c.whatsapp_e164;
     const mobile = c.whatsapp_e164 || c.mobile_number;
     if (window.confirm(`Are you sure you want to delete customer "${name}" (${mobile})?`)) {
-      api.contacts.delete(c.id || mobile).then(() => {
-        refreshList();
-        showToast(`Deleted customer "${name}"`);
-      });
+      api.contacts
+        .delete(c.id || mobile)
+        .then(() => {
+          refreshList();
+          showToast(`Deleted customer "${name}"`);
+        })
+        .catch((err) => {
+          alert(`Failed to delete contact: ${err.message}`);
+        });
     }
   };
 
   const handleClearAll = () => {
-    alert('Bulk deletion is disabled in multi-tenant mode to protect customer data.');
+    if (
+      window.confirm(
+        `Delete ALL ${totalCount} contacts in this workspace? This will permanently remove all customer records and message logs.`
+      )
+    ) {
+      api.contacts
+        .clearAll()
+        .then((res: any) => {
+          refreshList();
+          showToast(`Cleared ${res?.deleted_count ?? 'all'} contacts.`);
+        })
+        .catch((err) => {
+          alert(`Failed to clear contacts: ${err.message}`);
+        });
+    }
   };
 
   return (
@@ -109,10 +130,13 @@ export default function CustomersPage() {
             <Upload size={14} /> Bulk Import (Excel/CSV)
           </button>
           <button
-            onClick={() => setShowAddModal(true)}
+            onClick={() => {
+              setEditingContact(null);
+              setShowAddModal(true);
+            }}
             className="btn-primary text-xs px-3.5 py-2 flex items-center gap-1.5"
           >
-            <Plus size={14} /> Add / Update Customer
+            <Plus size={14} /> Add / Save Contact
           </button>
         </div>
       </div>
@@ -210,7 +234,7 @@ export default function CustomersPage() {
                       <td className="py-3.5 px-4 text-gray-600">{c.email || '—'}</td>
                       <td className="py-3.5 px-4">
                         <div className="flex flex-wrap gap-1">
-                          {(c.tags || []).map((t: string) => (
+                          {(c.extra?.tags || c.tags || []).map((t: string) => (
                             <span
                               key={t}
                               className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded text-[10px] font-semibold"
@@ -255,6 +279,17 @@ export default function CustomersPage() {
                           >
                             Chat ↗
                           </a>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingContact(c);
+                              setShowAddModal(true);
+                            }}
+                            className="text-gray-500 hover:text-emerald-700 p-1.5 rounded hover:bg-emerald-50 transition"
+                            title={`Edit customer ${c.name || phone}`}
+                          >
+                            <Pencil size={14} />
+                          </button>
                           <button
                             type="button"
                             onClick={() => handleDelete(c)}
@@ -321,14 +356,20 @@ export default function CustomersPage() {
         )}
       </div>
 
-      {/* Add / Update Modal */}
+      {/* Add / Edit Modal */}
       {showAddModal && (
         <AddModal
-          onClose={() => setShowAddModal(false)}
-          onSaved={(c) => {
+          editingContact={editingContact}
+          onClose={() => {
             setShowAddModal(false);
+            setEditingContact(null);
+          }}
+          onSaved={(c) => {
+            const wasEdit = Boolean(editingContact);
+            setShowAddModal(false);
+            setEditingContact(null);
             refreshList();
-            showToast(`Saved customer ${c.name} (${c.whatsapp_e164})`);
+            showToast(`${wasEdit ? 'Updated' : 'Saved'} contact ${c.name} (${c.whatsapp_e164})`);
           }}
         />
       )}
@@ -348,40 +389,79 @@ export default function CustomersPage() {
   );
 }
 
-function AddModal({ onClose, onSaved }: { onClose: () => void; onSaved: (c: any) => void }) {
-  const [name, setName] = useState('');
-  const [mobile, setMobile] = useState('');
-  const [email, setEmail] = useState('');
-  const [tags, setTags] = useState('VIP, Direct Customer');
+function AddModal({
+  editingContact,
+  onClose,
+  onSaved,
+}: {
+  editingContact?: any | null;
+  onClose: () => void;
+  onSaved: (c: any) => void;
+}) {
+  const [name, setName] = useState(editingContact?.name || editingContact?.display_name || '');
+  const [mobile, setMobile] = useState(editingContact?.whatsapp_e164 || editingContact?.mobile_number || '');
+  const [email, setEmail] = useState(editingContact?.email || '');
+  const existingTags = editingContact?.extra?.tags || editingContact?.tags;
+  const [tags, setTags] = useState(
+    Array.isArray(existingTags) ? existingTags.join(', ') : editingContact ? '' : 'VIP, Direct Customer'
+  );
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!mobile.trim() || !name.trim()) return;
 
     let cleaned = mobile.replace(/[^0-9+]/g, '');
-    if (!cleaned.startsWith('+')) {
-      if (cleaned.length === 10) cleaned = '+91' + cleaned;
+    if (!cleaned.startsWith('+') && cleaned.length === 10) {
+      cleaned = '+91' + cleaned;
     }
 
-    api.contacts
-      .create({
-        name: name.trim(),
-        phone: cleaned,
-        email: email.trim() || undefined,
-        consent_confirmed: true,
-      })
-      .then((res: any) => onSaved(res.data || res));
+    const tagList = tags
+      .split(',')
+      .map((t: string) => t.trim())
+      .filter(Boolean);
+
+    setSaving(true);
+    setError(null);
+    try {
+      const res: any = editingContact?.id
+        ? await api.contacts.update(editingContact.id, {
+            name: name.trim(),
+            phone: cleaned,
+            email: email.trim() || null,
+            tags: tagList,
+          })
+        : await api.contacts.create({
+            name: name.trim(),
+            phone: cleaned,
+            email: email.trim() || undefined,
+            tags: tagList,
+            consent_confirmed: true,
+          });
+      onSaved(res?.data || res);
+    } catch (err: any) {
+      setError(err.message || 'Failed to save contact');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
       <div className="card w-full max-w-md p-6 space-y-4 shadow-xl">
         <div className="flex items-center justify-between border-b pb-3">
-          <h2 className="text-base font-bold text-gray-900">Add / Update Customer</h2>
+          <h2 className="text-base font-bold text-gray-900">
+            {editingContact ? 'Edit Contact' : 'Add / Save Contact'}
+          </h2>
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600">
             <X size={18} />
           </button>
         </div>
+
+        {error && (
+          <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-red-700 text-xs">{error}</div>
+        )}
 
         <form onSubmit={handleSubmit} className="space-y-4 text-xs">
           <div>
@@ -395,7 +475,7 @@ function AddModal({ onClose, onSaved }: { onClose: () => void; onSaved: (c: any)
               required
             />
             <p className="text-[10px] text-gray-400 mt-1">
-              If this mobile already exists, customer profile will be updated with new details.
+              If this mobile already exists, the contact profile will be updated.
             </p>
           </div>
 
@@ -436,8 +516,8 @@ function AddModal({ onClose, onSaved }: { onClose: () => void; onSaved: (c: any)
             <button type="button" onClick={onClose} className="btn-secondary text-xs">
               Cancel
             </button>
-            <button type="submit" className="btn-primary text-xs">
-              Save Customer
+            <button type="submit" disabled={saving} className="btn-primary text-xs">
+              {saving ? 'Saving...' : editingContact ? 'Save Changes' : 'Save Contact'}
             </button>
           </div>
         </form>

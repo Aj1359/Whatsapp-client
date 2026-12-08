@@ -100,7 +100,7 @@ router.get('/selectable', async (req: Request, res: Response) => {
       query += ` JOIN list_members lm ON c.id = lm.contact_id AND lm.list_id = $2`;
     }
 
-    query += ` WHERE c.org_id = $1 AND c.status = 'active' AND c.opt_in_confirmed_at IS NOT NULL ORDER BY c.name ASC`;
+    query += ` WHERE c.org_id = $1 AND c.status = 'active' ORDER BY c.name ASC`;
 
     const { rows } = await client.query(query, params);
     return res.json({ data: rows, total: rows.length });
@@ -118,6 +118,7 @@ const createContactSchema = z.object({
   name: z.string().min(1, 'Name is required'),
   phone: z.string().min(1, 'Phone is required'),
   email: z.string().email().optional().or(z.literal('')),
+  tags: z.array(z.string()).optional(),
   consent_confirmed: z.boolean().refine((val) => val === true, {
     message: 'Explicit opt-in consent confirmation is required',
   }),
@@ -134,7 +135,7 @@ router.post('/', async (req: Request, res: Response) => {
     });
   }
 
-  const { name, phone, email, opt_in_source, list_ids } = parsed.data;
+  const { name, phone, email, tags, opt_in_source, list_ids } = parsed.data;
   const norm = normalisePhoneNumber(phone, 'IN');
   if (!norm.isValid || !norm.e164) {
     return res.status(400).json({
@@ -165,19 +166,31 @@ router.post('/', async (req: Request, res: Response) => {
       });
     }
 
+    const extraJson = tags ? JSON.stringify({ tags }) : null;
     const insertRes = await client.query(
       `INSERT INTO contacts (
-        org_id, name, whatsapp_e164, phone_raw, email, status, opt_in_confirmed_at, opt_in_source
-      ) VALUES ($1, $2, $3, $4, $5, 'active', NOW(), $6)
+        org_id, name, whatsapp_e164, phone_raw, email, extra, status, opt_in_confirmed_at, opt_in_source
+      ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'active', NOW(), $7)
       ON CONFLICT (org_id, whatsapp_e164) DO UPDATE SET
         name = EXCLUDED.name,
         email = COALESCE(EXCLUDED.email, contacts.email),
+        extra = COALESCE(EXCLUDED.extra, contacts.extra),
         updated_at = NOW()
       RETURNING *`,
-      [orgId, name, norm.e164, phone, email || null, opt_in_source]
+      [orgId, name.trim(), norm.e164, phone, email || null, extraJson, opt_in_source]
     );
 
     contactId = insertRes.rows[0].id;
+
+    // Link any past unlinked inbound/outbound inquiries for this phone number
+    await client.query(
+      `UPDATE inbound_messages SET contact_id = $1 WHERE org_id = $2 AND from_e164 = $3 AND contact_id IS NULL`,
+      [contactId, orgId, norm.e164]
+    );
+    await client.query(
+      `UPDATE outbound_replies SET contact_id = $1 WHERE org_id = $2 AND to_e164 = $3 AND contact_id IS NULL`,
+      [contactId, orgId, norm.e164]
+    );
 
     if (Array.isArray(list_ids) && list_ids.length > 0) {
       for (const listId of list_ids) {
@@ -405,25 +418,179 @@ router.post('/:id/opt-out', async (req: Request, res: Response) => {
   }
 });
 
-// ── DELETE /api/contacts/:id ──────────────────────────────────────────────────
-router.delete('/:id', async (req: Request, res: Response) => {
+// ── PUT /api/contacts/:id (Edit Contact) ─────────────────────────────────────
+const updateContactSchema = z.object({
+  name: z.string().min(1, 'Name is required'),
+  phone: z.string().min(1, 'Phone is required'),
+  email: z.string().email().optional().or(z.literal('')).nullable(),
+  tags: z.array(z.string()).optional(),
+});
+
+router.put('/:id', async (req: Request, res: Response) => {
+  const orgId = getOrgId(req);
+  const contactId = parseInt(req.params.id, 10);
+  if (isNaN(contactId)) {
+    return res.status(400).json({ error: { code: 'INVALID_ID', message: 'Invalid contact ID' } });
+  }
+
+  const parsed = updateContactSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: { code: 'INVALID_INPUT', issues: parsed.error.issues } });
+  }
+
+  const { name, phone, email, tags } = parsed.data;
+  const norm = normalisePhoneNumber(phone, 'IN');
+  if (!norm.isValid || !norm.e164) {
+    return res.status(400).json({ error: { code: 'INVALID_PHONE', message: `Invalid phone number: ${phone}` } });
+  }
+
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    // Prevent colliding with another contact's phone number in the same org
+    const dupRes = await client.query(
+      `SELECT id FROM contacts WHERE org_id = $1 AND whatsapp_e164 = $2 AND id != $3`,
+      [orgId, norm.e164, contactId]
+    );
+    if (dupRes.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        error: { code: 'DUPLICATE_PHONE', message: `Another contact already uses ${norm.e164}` },
+      });
+    }
+
+    const { rows } = await client.query(
+      `UPDATE contacts
+       SET name = $1,
+           whatsapp_e164 = $2,
+           phone_raw = $3,
+           email = $4,
+           extra = CASE
+             WHEN $5::jsonb IS NOT NULL THEN jsonb_set(COALESCE(extra, '{}'::jsonb), '{tags}', $5::jsonb)
+             ELSE extra
+           END,
+           updated_at = NOW()
+       WHERE id = $6 AND org_id = $7
+       RETURNING *`,
+      [
+        name.trim(),
+        norm.e164,
+        phone,
+        email ? email.trim() : null,
+        tags ? JSON.stringify(tags) : null,
+        contactId,
+        orgId,
+      ]
+    );
+
+    if (rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Contact not found' } });
+    }
+
+    await client.query(
+      `UPDATE inbound_messages SET contact_id = $1 WHERE org_id = $2 AND from_e164 = $3 AND contact_id IS NULL`,
+      [contactId, orgId, norm.e164]
+    );
+
+    await client.query('COMMIT');
+    return res.json({ data: rows[0] });
+  } catch (err: any) {
+    if (client) await client.query('ROLLBACK');
+    return res.status(500).json({ error: { code: 'DATABASE_ERROR', message: err.message } });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+// ── DELETE /api/contacts/clear-all ───────────────────────────────────────────
+router.delete('/clear-all', async (req: Request, res: Response) => {
   const orgId = getOrgId(req);
   let client;
   try {
     client = await pool.connect();
+    await client.query('BEGIN');
+
+    await client.query(
+      `DELETE FROM forwards WHERE org_id = $1`,
+      [orgId]
+    );
+    await client.query(
+      `DELETE FROM outbound_replies WHERE org_id = $1`,
+      [orgId]
+    );
+    await client.query(
+      `DELETE FROM inbound_messages WHERE org_id = $1`,
+      [orgId]
+    );
+    await client.query(
+      `DELETE FROM messages WHERE org_id = $1`,
+      [orgId]
+    );
+    await client.query(
+      `DELETE FROM sequence_state WHERE contact_id IN (SELECT id FROM contacts WHERE org_id = $1)`,
+      [orgId]
+    );
+    await client.query(
+      `DELETE FROM list_members WHERE contact_id IN (SELECT id FROM contacts WHERE org_id = $1)`,
+      [orgId]
+    );
+    const { rowCount } = await client.query(
+      `DELETE FROM contacts WHERE org_id = $1`,
+      [orgId]
+    );
+
+    await client.query('COMMIT');
+    return res.json({ data: { deleted_count: rowCount || 0 } });
+  } catch (err: any) {
+    if (client) await client.query('ROLLBACK');
+    return res.status(500).json({ error: { code: 'DATABASE_ERROR', message: err.message } });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+// ── DELETE /api/contacts/:id (Cascade Delete in Transaction) ─────────────────
+router.delete('/:id', async (req: Request, res: Response) => {
+  const orgId = getOrgId(req);
+  const contactId = parseInt(req.params.id, 10);
+  if (isNaN(contactId)) {
+    return res.status(400).json({ error: { code: 'INVALID_ID', message: 'Invalid contact ID' } });
+  }
+
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    await client.query(`DELETE FROM list_members WHERE contact_id = $1`, [contactId]);
+    await client.query(`DELETE FROM sequence_state WHERE contact_id = $1`, [contactId]);
+    await client.query(`DELETE FROM outbound_replies WHERE contact_id = $1 AND org_id = $2`, [contactId, orgId]);
+    await client.query(`DELETE FROM messages WHERE contact_id = $1 AND org_id = $2`, [contactId, orgId]);
+    await client.query(
+      `DELETE FROM forwards WHERE inbound_message_id IN (SELECT id FROM inbound_messages WHERE contact_id = $1 AND org_id = $2)`,
+      [contactId, orgId]
+    );
+    await client.query(`DELETE FROM inbound_messages WHERE contact_id = $1 AND org_id = $2`, [contactId, orgId]);
+
     const { rowCount } = await client.query(
       `DELETE FROM contacts WHERE id = $1 AND org_id = $2`,
-      [req.params.id, orgId]
+      [contactId, orgId]
     );
 
     if (rowCount === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({
         error: { code: 'NOT_FOUND', message: 'Contact not found' },
       });
     }
 
+    await client.query('COMMIT');
     return res.json({ data: { deleted: true } });
   } catch (err: any) {
+    if (client) await client.query('ROLLBACK');
     return res.status(500).json({
       error: { code: 'DATABASE_ERROR', message: err.message },
     });
