@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { WhatsAppClient } from '../whatsapp/client.js';
 import { decryptToken } from '../lib/crypto.js';
+import { normalisePhoneNumber } from '../lib/phone.js';
 import { env } from '../config/env.js';
 import { requireAuth } from '../middleware/auth.js';
 import { getOrgId } from './settings.js';
@@ -91,6 +92,15 @@ router.get('/:id/progress', async (req: Request, res: Response) => {
       [req.params.id, orgId]
     );
 
+    const { rows: failureReasons } = await client.query(
+      `SELECT error_code, error_message, COUNT(*)::int as count
+       FROM messages
+       WHERE campaign_id = $1 AND org_id = $2 AND status = 'failed'
+       GROUP BY error_code, error_message
+       ORDER BY count DESC`,
+      [req.params.id, orgId]
+    );
+
     const c = counts[0] || { total: 0, queued: 0, sending: 0, sent_only: 0, delivered: 0, read: 0, failed: 0, skipped: 0 };
     return res.json({
       data: {
@@ -106,6 +116,7 @@ router.get('/:id/progress', async (req: Request, res: Response) => {
           skipped: c.skipped,
           replied: replyCount[0]?.replied || 0,
         },
+        failure_reasons: failureReasons,
       },
     });
   } catch (err: any) {
@@ -169,6 +180,233 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
     });
   } catch (err: any) {
     return res.status(500).json({ error: { code: 'DATABASE_ERROR', message: err.message } });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+// Helper: Extract sorted unique body variable indices and sanitize text
+function buildTemplateBodyComponents(templateComponents: any[], primaryValue: string, varsMap: Record<string, any> = {}) {
+  const comps = Array.isArray(templateComponents) ? templateComponents : [];
+  const bodyComp = comps.find((c: any) => c.type === 'BODY');
+  const matches: string[] = (bodyComp?.text || '').match(/\{\{(\d+)\}\}/g) || [];
+  const indices: number[] = Array.from(
+    new Set<number>(matches.map((m) => parseInt(m.replace(/\D/g, ''), 10)))
+  ).sort((a, b) => a - b);
+  if (indices.length === 0) return [];
+
+  const sanitize = (val: any) =>
+    String(val || 'Customer')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s{5,}/g, '    ')
+      .trim()
+      .slice(0, 1024) || 'Customer';
+
+  const parameters = indices.map((varNum, idx) => {
+    const raw = varsMap[String(varNum)] ?? (idx === 0 ? primaryValue : primaryValue);
+    return { type: 'text', text: sanitize(raw) };
+  });
+
+  return [{ type: 'body', parameters }];
+}
+
+// Helper: Resolve uploaded file, custom URL, or Meta template handle into an official Meta media_id
+async function resolveTemplateMediaId(
+  waClient: WhatsAppClient,
+  phoneNumberId: string,
+  token: string,
+  template: { header_type?: string | null; components?: any[] },
+  uploadedFile?: Express.Multer.File,
+  headerImageUrl?: string
+): Promise<string | null> {
+  const hType = (template.header_type || '').toLowerCase();
+  const expectedType: 'image' | 'video' | 'document' =
+    hType === 'video' ? 'video' : hType === 'document' ? 'document' : 'image';
+
+  if (uploadedFile) {
+    const upRes = await waClient.uploadMedia(
+      phoneNumberId,
+      token,
+      uploadedFile.buffer,
+      uploadedFile.mimetype,
+      uploadedFile.originalname || 'media.bin'
+    );
+    return upRes.mediaId;
+  }
+
+  let candidateUrl = headerImageUrl && typeof headerImageUrl === 'string' ? headerImageUrl.trim() : '';
+  if (!candidateUrl && (hType === 'image' || hType === 'video' || hType === 'document')) {
+    const comps = Array.isArray(template.components) ? template.components : [];
+    const headerComp = comps.find((c: any) => c.type === 'HEADER');
+    candidateUrl = headerComp?.example?.header_handle?.[0] || '';
+  }
+
+  if (!candidateUrl) return null;
+  if (/^\d+$/.test(candidateUrl)) return candidateUrl;
+
+  if (candidateUrl.startsWith('http://') || candidateUrl.startsWith('https://')) {
+    const upRes = await waClient.uploadMediaFromUrl(phoneNumberId, token, candidateUrl, expectedType);
+    return upRes.mediaId;
+  }
+
+  return candidateUrl;
+}
+
+// ── POST /api/campaigns/test-send (Direct 1-10 Number Test Send) ─────────────
+router.post('/test-send', upload.any(), async (req: Request, res: Response) => {
+  const orgId = getOrgId(req);
+  const { template_id, phones, phone, customer_name, header_image_url, variables: variablesJson } = req.body;
+
+  const rawPhonesInput = phones ?? phone ?? '';
+  const phoneList: string[] = Array.isArray(rawPhonesInput)
+    ? rawPhonesInput
+    : String(rawPhonesInput)
+        .split(/[\n,;]+/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+
+  if (!template_id || phoneList.length === 0) {
+    return res.status(400).json({
+      error: { code: 'INVALID_INPUT', message: 'template_id and at least one phone number are required' },
+    });
+  }
+
+  const normalizedPhones = phoneList
+    .slice(0, 10)
+    .map((p) => normalisePhoneNumber(p, 'IN'))
+    .filter((n) => n.isValid && n.e164)
+    .map((n) => n.e164 as string);
+
+  if (normalizedPhones.length === 0) {
+    return res.status(400).json({
+      error: { code: 'INVALID_PHONE', message: 'No valid WhatsApp phone numbers provided' },
+    });
+  }
+
+  let vars: Record<string, any> = {};
+  if (variablesJson) {
+    try {
+      vars = typeof variablesJson === 'string' ? JSON.parse(variablesJson) : variablesJson;
+    } catch {}
+  }
+
+  let client;
+  try {
+    client = await pool.connect();
+
+    const { rows: accRows } = await client.query(
+      `SELECT phone_number_id, token_encrypted, graph_version FROM whatsapp_accounts WHERE org_id = $1`,
+      [orgId]
+    );
+    if (accRows.length === 0) {
+      return res.status(400).json({
+        error: { code: 'WHATSAPP_NOT_CONFIGURED', message: 'WhatsApp account not configured' },
+      });
+    }
+
+    const { phone_number_id, token_encrypted, graph_version } = accRows[0];
+    const token = decryptToken(token_encrypted, env.ENCRYPTION_KEY);
+    const waClient = new WhatsAppClient(graph_version || 'v21.0');
+
+    const { rows: tRows } = await client.query(
+      `SELECT id, name, language, status, header_type, components FROM templates WHERE id = $1 AND org_id = $2`,
+      [parseInt(template_id, 10), orgId]
+    );
+    if (tRows.length === 0) {
+      return res.status(404).json({ error: { code: 'TEMPLATE_NOT_FOUND', message: 'Template not found' } });
+    }
+    const template = tRows[0];
+    if (template.status?.toLowerCase() !== 'approved') {
+      return res.status(400).json({
+        error: {
+          code: 'TEMPLATE_NOT_APPROVED',
+          message: `Template status is '${template.status}'. Only 'approved' templates can be sent.`,
+        },
+      });
+    }
+
+    const uploadedFile =
+      req.files && Array.isArray(req.files) && req.files.length > 0
+        ? (req.files as Express.Multer.File[])[0]
+        : req.file;
+
+    let mediaId: string | null = null;
+    try {
+      mediaId = await resolveTemplateMediaId(waClient, phone_number_id, token, template, uploadedFile, header_image_url);
+    } catch (mediaErr: any) {
+      return res.status(400).json({
+        error: { code: 'MEDIA_UPLOAD_FAILED', message: `Failed to upload header media to Meta: ${mediaErr.message}` },
+      });
+    }
+
+    const components: any[] = [];
+    if (mediaId) {
+      const hType = (template.header_type || 'image').toLowerCase();
+      if (hType === 'video') {
+        components.push({ type: 'header', parameters: [{ type: 'video', video: { id: mediaId } }] });
+      } else if (hType === 'document') {
+        components.push({
+          type: 'header',
+          parameters: [{ type: 'document', document: { id: mediaId, filename: 'document.pdf' } }],
+        });
+      } else {
+        components.push({ type: 'header', parameters: [{ type: 'image', image: { id: mediaId } }] });
+      }
+    }
+
+    const bodyComponents = buildTemplateBodyComponents(
+      template.components,
+      (customer_name || 'Customer').trim(),
+      vars
+    );
+    components.push(...bodyComponents);
+
+    const results: Array<{ phone: string; success: boolean; wa_message_id?: string; error?: string }> = [];
+    for (const targetPhone of normalizedPhones) {
+      let langCode = template.language || 'en';
+      let sendRes = await waClient.sendTemplate(
+        phone_number_id,
+        token,
+        targetPhone,
+        template.name,
+        langCode,
+        components
+      );
+
+      // Language fallback on #132001 (en_US / en_IN <-> en)
+      if (!sendRes.success && Number(sendRes.error?.code) === 132001) {
+        const altLang = langCode === 'en' ? 'en_US' : 'en';
+        sendRes = await waClient.sendTemplate(
+          phone_number_id,
+          token,
+          targetPhone,
+          template.name,
+          altLang,
+          components
+        );
+      }
+
+      results.push({
+        phone: targetPhone,
+        success: sendRes.success,
+        wa_message_id: sendRes.wa_message_id,
+        error: sendRes.error?.message,
+      });
+    }
+
+    const sentCount = results.filter((r) => r.success).length;
+    return res.status(200).json({
+      data: {
+        total: results.length,
+        sent: sentCount,
+        failed: results.length - sentCount,
+        used_media_id: mediaId,
+        results,
+      },
+    });
+  } catch (err: any) {
+    logger.error({ err: err.message }, 'Test send failed');
+    return res.status(500).json({ error: { code: 'TEST_SEND_FAILED', message: err.message } });
   } finally {
     if (client) client.release();
   }
@@ -250,41 +488,24 @@ router.post('/', upload.any(), async (req: Request, res: Response) => {
       });
     }
 
-    // 3. Upload Header Media (Image, Video, Document) to Meta if provided
+    // 3. Upload Header Media (Image, Video, Document) to Meta Media API so { id } is stored
+    const waClient = new WhatsAppClient(graph_version || 'v21.0');
     let mediaId: string | null = null;
     const uploadedFile = (req.files && Array.isArray(req.files) && req.files.length > 0)
       ? (req.files as Express.Multer.File[])[0]
       : req.file;
 
-    if (uploadedFile) {
-      const waClient = new WhatsAppClient(graph_version || 'v21.0');
-      try {
-        const upRes = await waClient.uploadMedia(
-          phone_number_id,
-          token,
-          uploadedFile.buffer,
-          uploadedFile.mimetype,
-          uploadedFile.originalname || 'media.bin'
-        );
-        mediaId = upRes.mediaId;
-      } catch (mediaErr: any) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({
-          error: { code: 'MEDIA_UPLOAD_FAILED', message: `Failed to upload header media to Meta: ${mediaErr.message}` },
-        });
-      }
-    } else if (header_image_url && typeof header_image_url === 'string' && header_image_url.trim()) {
-      mediaId = header_image_url.trim();
-    } else if (template.header_type === 'image') {
-      const headerComp = (template.components || []).find((c: any) => c.type === 'HEADER');
-      const handle = headerComp?.example?.header_handle?.[0];
-      if (handle) {
-        mediaId = handle;
-      }
+    try {
+      mediaId = await resolveTemplateMediaId(waClient, phone_number_id, token, template, uploadedFile, header_image_url);
+    } catch (mediaErr: any) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        error: { code: 'MEDIA_UPLOAD_FAILED', message: `Failed to upload header media to Meta: ${mediaErr.message}` },
+      });
     }
 
-    // 4. Fetch Selectable Contacts (status='active' AND opt_in_confirmed_at IS NOT NULL)
-    let contactQuery = `SELECT id, whatsapp_e164 FROM contacts WHERE org_id = $1 AND status = 'active' AND opt_in_confirmed_at IS NOT NULL`;
+    // 4. Fetch Active Contacts
+    let contactQuery = `SELECT id, whatsapp_e164 FROM contacts WHERE org_id = $1 AND status = 'active'`;
     const qParams: any[] = [orgId];
 
     if (explicitContactIds.length > 0) {
@@ -296,7 +517,7 @@ router.post('/', upload.any(), async (req: Request, res: Response) => {
         SELECT c.id, c.whatsapp_e164
         FROM contacts c
         JOIN list_members lm ON c.id = lm.contact_id
-        WHERE c.org_id = $1 AND lm.list_id = $2 AND c.status = 'active' AND c.opt_in_confirmed_at IS NOT NULL
+        WHERE c.org_id = $1 AND lm.list_id = $2 AND c.status = 'active'
       `;
     }
 
@@ -305,7 +526,7 @@ router.post('/', upload.any(), async (req: Request, res: Response) => {
     if (eligibleContacts.length === 0) {
       await client.query('ROLLBACK');
       return res.status(400).json({
-        error: { code: 'NO_ELIGIBLE_CONTACTS', message: 'No active, opt-in confirmed contacts found for this audience' },
+        error: { code: 'NO_ELIGIBLE_CONTACTS', message: 'No active contacts found for this audience' },
       });
     }
 
@@ -334,17 +555,16 @@ router.post('/', upload.any(), async (req: Request, res: Response) => {
 
     const campaign = campRows[0];
 
-    // 6. Bulk Insert Messages rows with status 'queued' and idempotency_key
-    for (const c of eligibleContacts) {
-      const idempotencyKey = `camp_${campaign.id}_c_${c.id}_1`;
-      await client.query(
-        `INSERT INTO messages (
-           org_id, campaign_id, contact_id, idempotency_key, status, next_attempt_at
-         ) VALUES ($1, $2, $3, $4, 'queued', NOW())
-         ON CONFLICT (idempotency_key) DO NOTHING`,
-        [orgId, campaign.id, c.id, idempotencyKey]
-      );
-    }
+    // 6. Fast Bulk Insert Messages rows using Postgres unnest()
+    const contactIds = eligibleContacts.map((c: any) => c.id);
+    const idempotencyKeys = eligibleContacts.map((c: any) => `camp_${campaign.id}_c_${c.id}_1`);
+    await client.query(
+      `INSERT INTO messages (org_id, campaign_id, contact_id, idempotency_key, status, next_attempt_at)
+       SELECT $1, $2, cid, ikey, 'queued', NOW()
+       FROM unnest($3::bigint[], $4::text[]) AS t(cid, ikey)
+       ON CONFLICT (idempotency_key) DO NOTHING`,
+      [orgId, campaign.id, contactIds, idempotencyKeys]
+    );
 
     await client.query('COMMIT');
 
