@@ -670,6 +670,14 @@ function ConnectTemplateModal({
   );
 }
 
+function getCopyCodeDefault(template: MetaTemplate): string | null {
+  const comps = Array.isArray(template.components) ? template.components : [];
+  const btnComp = comps.find((c: any) => c.type === 'BUTTONS');
+  const copyBtn = (btnComp?.buttons || []).find((b: any) => (b.type || '').toUpperCase() === 'COPY_CODE');
+  if (!copyBtn) return null;
+  return String(copyBtn.example?.[0] || 'OFFER');
+}
+
 // ── Test Send Modal (1-10 Numbers Direct Send) ───────────────────────────────
 function TestSendModal({
   template,
@@ -681,8 +689,10 @@ function TestSendModal({
   onSent: (res: any) => void;
 }) {
   const metaCreds = JSON.parse(localStorage.getItem('reachflow-active-wa') || '{}');
+  const defaultCoupon = getCopyCodeDefault(template);
   const [phone, setPhone] = useState(metaCreds.displayPhone || '');
   const [customerName, setCustomerName] = useState(metaCreds.verifiedName || 'Customer');
+  const [couponCode, setCouponCode] = useState(defaultCoupon || '');
   const [headerImageUrl, setHeaderImageUrl] = useState(template.header_url || '');
   const [headerFile, setHeaderFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
@@ -700,6 +710,9 @@ function TestSendModal({
       fd.append('template_id', String((template as any).id || 1));
       fd.append('phones', phone.trim());
       fd.append('customer_name', customerName.trim() || 'Customer');
+      if (defaultCoupon !== null) {
+        fd.append('variables', JSON.stringify({ coupon_code: couponCode.trim() || defaultCoupon }));
+      }
       if (headerFile) {
         fd.append('file', headerFile);
       } else if (headerImageUrl.trim()) {
@@ -776,6 +789,21 @@ function TestSendModal({
             />
           </div>
 
+          {defaultCoupon !== null && (
+            <div>
+              <label className="label">Offer Coupon Code (for Copy Code Button) *</label>
+              <input
+                type="text"
+                className="input font-mono font-bold"
+                value={couponCode}
+                onChange={(e) => setCouponCode(e.target.value)}
+                placeholder={defaultCoupon}
+                maxLength={15}
+                required
+              />
+            </div>
+          )}
+
           {hasMediaHeader && (
             <div className="space-y-2 p-3 bg-gray-50 border rounded-lg">
               <label className="label mb-0">Template Header Media (Synced from Meta)</label>
@@ -847,9 +875,11 @@ function BroadcastModal({
   onClose: () => void;
   onDispatched: (summary: { total: number; sent: number; failed: number; error?: string; recipients?: any[] }) => void;
 }) {
+  const defaultCoupon = getCopyCodeDefault(template);
   const [loading, setLoading] = useState(false);
   const [headerImageUrl, setHeaderImageUrl] = useState(template.header_url || '');
   const [headerFile, setHeaderFile] = useState<File | null>(null);
+  const [couponCode, setCouponCode] = useState(defaultCoupon || '');
   const [error, setError] = useState<string | null>(null);
 
   // Search, filter tabs & pagination limit
@@ -972,6 +1002,9 @@ function BroadcastModal({
 
       // Pass only the chosen recipient contact IDs
       fd.append('contact_ids', JSON.stringify(Array.from(selectedIds)));
+      if (defaultCoupon !== null) {
+        fd.append('variables', JSON.stringify({ coupon_code: couponCode.trim() || defaultCoupon }));
+      }
 
       const hasMediaHeader =
         template.header_type === 'image' || template.header_type === 'video' || template.header_type === 'document';
@@ -1223,6 +1256,21 @@ function BroadcastModal({
             )}
           </div>
         </div>
+
+        {defaultCoupon !== null && (
+          <div className="shrink-0">
+            <label className="label">Offer Coupon Code (for Copy Code Button) *</label>
+            <input
+              type="text"
+              className="input text-xs font-mono font-bold"
+              placeholder={defaultCoupon}
+              value={couponCode}
+              onChange={(e) => setCouponCode(e.target.value)}
+              maxLength={15}
+              required
+            />
+          </div>
+        )}
 
         {(template.header_type === 'image' || template.header_type === 'video' || template.header_type === 'document') && (
           <div className="shrink-0 space-y-1.5">

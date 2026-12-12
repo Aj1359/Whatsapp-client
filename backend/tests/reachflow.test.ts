@@ -3,6 +3,7 @@ import { verifyMetaSignature, verifyWebhookChallenge, isStopReply } from '../src
 import { normalisePhoneNumber, maskPhoneNumber } from '../src/lib/phone.js';
 import { encryptToken, decryptToken } from '../src/lib/crypto.js';
 import { classifyMetaError } from '../src/whatsapp/errors.js';
+import { buildTemplateBodyComponents, buildTemplateButtonComponents } from '../src/whatsapp/templateComponents.js';
 import { scopeToBrand } from '../src/db/brand.js';
 import { createHmac } from 'crypto';
 
@@ -134,6 +135,24 @@ describe('Stage 10: ReachFlow V2 Security, Webhook & Integrity Test Suite', () =
       expect(scopeToBrand('organizations', 'growthflow')).toBe("organizations.brand = 'growthflow'");
       // Unknown brand falls back safely to reachflow
       expect(scopeToBrand('o', 'malicious; DROP TABLE organizations')).toBe("o.brand = 'reachflow'");
+    });
+  });
+
+  describe('7. Template Body & Button Component Builders', () => {
+    it('builds COPY_CODE button parameters from explicit vars or synced Meta example', () => {
+      const comps = [
+        { type: 'BODY', text: 'Hello {{1}}, welcome!' },
+        { type: 'BUTTONS', buttons: [{ type: 'COPY_CODE', text: 'Copy offer code', example: ['REACH'] }] },
+      ];
+      expect(buildTemplateBodyComponents(comps, 'Rahul')).toEqual([
+        { type: 'body', parameters: [{ type: 'text', text: 'Rahul' }] },
+      ]);
+      expect(buildTemplateButtonComponents(comps)).toEqual([
+        { type: 'button', sub_type: 'copy_code', index: '0', parameters: [{ type: 'coupon_code', coupon_code: 'REACH' }] },
+      ]);
+      expect(buildTemplateButtonComponents(comps, { coupon_code: 'SAVE20' })).toEqual([
+        { type: 'button', sub_type: 'copy_code', index: '0', parameters: [{ type: 'coupon_code', coupon_code: 'SAVE20' }] },
+      ]);
     });
   });
 });

@@ -4,6 +4,7 @@ import multer from 'multer';
 import { z } from 'zod';
 import { pool } from '../db/pool.js';
 import { WhatsAppClient } from '../whatsapp/client.js';
+import { buildTemplateBodyComponents, buildTemplateButtonComponents } from '../whatsapp/templateComponents.js';
 import { decryptToken } from '../lib/crypto.js';
 import { normalisePhoneNumber } from '../lib/phone.js';
 import { env } from '../config/env.js';
@@ -185,31 +186,6 @@ router.get('/:id/messages', async (req: Request, res: Response) => {
   }
 });
 
-// Helper: Extract sorted unique body variable indices and sanitize text
-function buildTemplateBodyComponents(templateComponents: any[], primaryValue: string, varsMap: Record<string, any> = {}) {
-  const comps = Array.isArray(templateComponents) ? templateComponents : [];
-  const bodyComp = comps.find((c: any) => c.type === 'BODY');
-  const matches: string[] = (bodyComp?.text || '').match(/\{\{(\d+)\}\}/g) || [];
-  const indices: number[] = Array.from(
-    new Set<number>(matches.map((m) => parseInt(m.replace(/\D/g, ''), 10)))
-  ).sort((a, b) => a - b);
-  if (indices.length === 0) return [];
-
-  const sanitize = (val: any) =>
-    String(val || 'Customer')
-      .replace(/[\r\n\t]+/g, ' ')
-      .replace(/\s{5,}/g, '    ')
-      .trim()
-      .slice(0, 1024) || 'Customer';
-
-  const parameters = indices.map((varNum, idx) => {
-    const raw = varsMap[String(varNum)] ?? (idx === 0 ? primaryValue : primaryValue);
-    return { type: 'text', text: sanitize(raw) };
-  });
-
-  return [{ type: 'body', parameters }];
-}
-
 // Helper: Resolve uploaded file, custom URL, or Meta template handle into an official Meta media_id
 async function resolveTemplateMediaId(
   waClient: WhatsAppClient,
@@ -360,6 +336,9 @@ router.post('/test-send', upload.any(), async (req: Request, res: Response) => {
       vars
     );
     components.push(...bodyComponents);
+
+    const buttonComponents = buildTemplateButtonComponents(template.components, vars);
+    components.push(...buttonComponents);
 
     const results: Array<{ phone: string; success: boolean; wa_message_id?: string; error?: string }> = [];
     for (const targetPhone of normalizedPhones) {

@@ -1,6 +1,7 @@
 import { pool } from '../db/pool.js';
 import { scopeToBrand } from '../db/brand.js';
 import { WhatsAppClient } from '../whatsapp/client.js';
+import { buildTemplateBodyComponents, buildTemplateButtonComponents } from '../whatsapp/templateComponents.js';
 import { decryptToken } from '../lib/crypto.js';
 import { env } from '../config/env.js';
 import { logger } from '../config/logger.js';
@@ -199,35 +200,11 @@ export async function processSendingBatch(): Promise<number> {
         }
       }
 
-      // 2. Body Parameters: Deduplicate {{1}}, {{2}} & sanitize whitespace
+      // 2. Body Parameters & Button Parameters (COPY_CODE / dynamic URL)
       const firstName = (msg.contact_name || '').split(' ')[0] || msg.contact_name || 'Customer';
-      const bodyComp = comps.find((c: any) => c.type === 'BODY');
-      const varMatches: string[] = (bodyComp?.text || '').match(/\{\{(\d+)\}\}/g) || [];
-      const uniqueIndices: number[] = Array.from(
-        new Set<number>(varMatches.map((m) => parseInt(m.replace(/\D/g, ''), 10)))
-      ).sort((a, b) => a - b);
-
-      const sanitizeVar = (val: any) =>
-        String(val || 'Customer')
-          .replace(/[\r\n\t]+/g, ' ')
-          .replace(/\s{5,}/g, '    ')
-          .trim()
-          .slice(0, 1024) || 'Customer';
-
-      const bodyParams = uniqueIndices.map((varNum, idx) => {
-        const textVal = msg.campaign_vars?.[String(varNum)] ?? (idx === 0 ? firstName : msg.contact_name || 'Customer');
-        return {
-          type: 'text',
-          text: sanitizeVar(textVal),
-        };
-      });
-
-      if (bodyParams.length > 0) {
-        components.push({
-          type: 'body',
-          parameters: bodyParams,
-        });
-      }
+      const varsMap = msg.campaign_vars || {};
+      components.push(...buildTemplateBodyComponents(comps, firstName, varsMap, msg.contact_name || 'Customer'));
+      components.push(...buildTemplateButtonComponents(comps, varsMap));
 
       // Send Template via WhatsApp Cloud API (with #132001 language fallback)
       let langCode = msg.template_language || 'en';
