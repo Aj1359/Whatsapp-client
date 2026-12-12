@@ -236,6 +236,9 @@ router.post('/whatsapp', async (req: Request, res: Response) => {
               } else if (msg.image) {
                 bodyText = msg.image.caption || '[image]';
                 mediaJson = { type: 'image', ...msg.image };
+              } else if (msg.sticker) {
+                bodyText = '[sticker]';
+                mediaJson = { type: 'image', ...msg.sticker };
               } else if (msg.video) {
                 bodyText = msg.video.caption || '[video]';
                 mediaJson = { type: 'video', ...msg.video };

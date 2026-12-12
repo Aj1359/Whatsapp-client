@@ -114,7 +114,10 @@ export class WhatsAppClient {
   async downloadMedia(mediaUrl: string, token: string): Promise<{ buffer: Buffer; contentType: string }> {
     const res = await fetch(mediaUrl, {
       method: 'GET',
-      headers: { Authorization: `Bearer ${token}` },
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'User-Agent': 'ReachFlow-MediaProxy/1.0',
+      },
     });
     if (!res.ok) {
       throw new Error(`Failed downloading Meta media (${res.status})`);

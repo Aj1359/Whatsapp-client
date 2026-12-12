@@ -38,17 +38,39 @@ function getThreadKey(inq: any): string {
   return inq.contact_id ? String(inq.contact_id) : `unreg:${inq.from_e164}`;
 }
 
+function parseMediaPayload(raw: any): any | null {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return raw;
+}
+
 /**
  * Fetches Meta inbound media through our authenticated backend proxy (/api/replies/media/:mediaId)
  * and renders inline images, videos, or document download links inside chat bubbles.
  */
 function InboundMediaAttachment({ media }: { media: any }) {
+  const parsed = parseMediaPayload(media);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [error, setError] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
 
-  const mediaId = media?.id;
-  const mediaType = (media?.type || (media?.mime_type?.startsWith('video/') ? 'video' : media?.mime_type?.startsWith('application/') ? 'document' : 'image')).toLowerCase();
+  const mediaId = parsed?.id;
+  const mediaType = (
+    parsed?.type ||
+    (parsed?.mime_type?.startsWith('video/')
+      ? 'video'
+      : parsed?.mime_type?.startsWith('audio/')
+      ? 'audio'
+      : parsed?.mime_type?.startsWith('application/')
+      ? 'document'
+      : 'image')
+  ).toLowerCase();
 
   useEffect(() => {
     if (!mediaId) return;
@@ -110,7 +132,7 @@ function InboundMediaAttachment({ media }: { media: any }) {
   }
 
   if (mediaType === 'document' || mediaType === 'audio') {
-    const fileName = media?.filename || (mediaType === 'audio' ? 'voice-message.ogg' : 'document.pdf');
+    const fileName = parsed?.filename || (mediaType === 'audio' ? 'voice-message.ogg' : 'document.pdf');
     return (
       <a
         href={blobUrl}
@@ -162,6 +184,7 @@ export default function RepliesChatPage() {
   const [attachedFile, setAttachedFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(true);
   const [threadLoading, setThreadLoading] = useState(false);
+  const [threadError, setThreadError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [filter, setFilter] = useState<'all' | 'unhandled'>('all');
   const [search, setSearch] = useState('');
@@ -250,9 +273,10 @@ export default function RepliesChatPage() {
     }
   }, [searchParams]);
 
-  // Select first user thread by default once loaded
+  // Select first user thread by default (or if URL param points to an obsolete/missing key)
   useEffect(() => {
-    if (!selectedThreadKey && groupedThreads.length > 0) {
+    if (groupedThreads.length === 0) return;
+    if (!selectedThreadKey) {
       setSelectedThreadKey(groupedThreads[0].threadKey);
     }
   }, [groupedThreads, selectedThreadKey]);
@@ -261,12 +285,15 @@ export default function RepliesChatPage() {
   const fetchThread = async (threadKey: string) => {
     try {
       setThreadLoading(true);
+      setThreadError(null);
       const data = await api.replies.getThread(threadKey);
       if (data) {
         setThreadData((data as any)?.data ?? data);
       }
     } catch (err: any) {
       console.warn('Failed loading thread:', err.message);
+      setThreadData(null);
+      setThreadError(err.message || 'Failed to load conversation');
     } finally {
       setThreadLoading(false);
     }
@@ -530,7 +557,24 @@ export default function RepliesChatPage() {
 
       {/* Right Column: Unified Chat Thread View */}
       <div className="flex-1 flex flex-col h-full bg-white">
-        {selectedThreadKey && threadData ? (
+        {selectedThreadKey && threadLoading && !threadData ? (
+          <div className="flex-1 flex flex-col items-center justify-center text-gray-400 space-y-2">
+            <RefreshCw size={28} className="animate-spin text-emerald-700" />
+            <p className="text-xs font-semibold">Loading conversation...</p>
+          </div>
+        ) : selectedThreadKey && threadError && !threadData ? (
+          <div className="flex-1 flex flex-col items-center justify-center text-red-600 space-y-3 p-6">
+            <AlertCircle size={32} />
+            <p className="text-sm font-semibold">{threadError}</p>
+            <button
+              type="button"
+              onClick={() => fetchThread(selectedThreadKey)}
+              className="btn-secondary text-xs"
+            >
+              Retry Loading Chat
+            </button>
+          </div>
+        ) : selectedThreadKey && threadData ? (
           <>
             {/* Thread Header */}
             <div className="p-4 border-b border-gray-200 flex flex-wrap items-center justify-between gap-3 bg-white shadow-sm">
@@ -598,10 +642,17 @@ export default function RepliesChatPage() {
               ) : (
                 threadData.thread?.map((item: any, idx: number) => {
                   const isInbound = item.direction === 'inbound';
-                  const hasMediaAttachment = Boolean(item.media && item.media.id);
+                  const parsedMedia = parseMediaPayload(item.media);
+                  const hasMediaAttachment = Boolean(parsedMedia && parsedMedia.id);
                   const showBodyText =
                     item.body &&
-                    !(hasMediaAttachment && (item.body === '[image]' || item.body === '[video]' || item.body === '[document]'));
+                    !(
+                      hasMediaAttachment &&
+                      (item.body === '[image]' ||
+                        item.body === '[sticker]' ||
+                        item.body === '[video]' ||
+                        item.body === '[document]')
+                    );
 
                   return (
                     <div key={idx} className={`flex flex-col ${isInbound ? 'items-start' : 'items-end'}`}>
@@ -618,7 +669,7 @@ export default function RepliesChatPage() {
                           </span>
                         )}
 
-                        {hasMediaAttachment && <InboundMediaAttachment media={item.media} />}
+                        {hasMediaAttachment && <InboundMediaAttachment media={parsedMedia} />}
 
                         {showBodyText && <p className="whitespace-pre-wrap">{item.body}</p>}
 

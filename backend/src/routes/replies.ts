@@ -35,6 +35,32 @@ async function resolveThreadTarget(client: any, orgId: string, rawKey: string) {
     if (rows.length > 0) {
       return { contact: rows[0], contactId: rows[0].id as number, phoneE164: rows[0].whatsapp_e164 as string };
     }
+
+    // Fallback: if contactId was orphaned by an earlier delete, recover via inbound_messages.from_e164
+    const { rows: orphanRows } = await client.query(
+      `SELECT from_e164, from_name FROM inbound_messages WHERE org_id = $1 AND contact_id = $2 ORDER BY received_at DESC LIMIT 1`,
+      [orgId, contactId]
+    );
+    if (orphanRows.length > 0) {
+      const recoveredPhone = orphanRows[0].from_e164 as string;
+      const { rows: liveContacts } = await client.query(
+        `SELECT id, name, whatsapp_e164, email, status FROM contacts WHERE whatsapp_e164 = $1 AND org_id = $2`,
+        [recoveredPhone, orgId]
+      );
+      if (liveContacts.length > 0) {
+        return {
+          contact: liveContacts[0],
+          contactId: liveContacts[0].id as number,
+          phoneE164: liveContacts[0].whatsapp_e164 as string,
+        };
+      }
+      return {
+        contact: null,
+        contactId: null as number | null,
+        phoneE164: recoveredPhone,
+        profileName: (orphanRows[0].from_name as string | null) || null,
+      };
+    }
   }
 
   const norm = normalisePhoneNumber(stripped, 'IN');
@@ -86,7 +112,7 @@ router.get('/', async (req: Request, res: Response) => {
     }
 
     const { rows } = await client.query(
-      `SELECT im.id, im.org_id, im.contact_id, im.from_e164, im.from_name, im.wa_message_id,
+      `SELECT im.id, im.org_id, c.id as contact_id, im.from_e164, im.from_name, im.wa_message_id,
               im.body, im.media, im.is_stop, im.handled, im.received_at, im.forwarded_at,
               im.matched_message_id, im.matched_campaign_id,
               c.name as contact_name,
@@ -94,7 +120,7 @@ router.get('/', async (req: Request, res: Response) => {
               (c.id IS NOT NULL) as is_saved_contact,
               camp.name as matched_campaign_name
        FROM inbound_messages im
-       LEFT JOIN contacts c ON im.contact_id = c.id
+       LEFT JOIN contacts c ON c.org_id = im.org_id AND c.whatsapp_e164 = im.from_e164
        LEFT JOIN campaigns camp ON im.matched_campaign_id = camp.id
        ${whereClause}
        ORDER BY im.received_at DESC
