@@ -231,7 +231,15 @@ async function resolveTemplateMediaId(
 // ── POST /api/campaigns/test-send (Direct 1-10 Number Test Send) ─────────────
 router.post('/test-send', upload.any(), async (req: Request, res: Response) => {
   const orgId = getOrgId(req);
-  const { template_id, phones, phone, customer_name, header_image_url, variables: variablesJson } = req.body;
+  const {
+    template_id,
+    template_name,
+    phones,
+    phone,
+    customer_name,
+    header_image_url,
+    variables: variablesJson,
+  } = req.body;
 
   const rawPhonesInput = phones ?? phone ?? '';
   const phoneList: string[] = Array.isArray(rawPhonesInput)
@@ -241,21 +249,9 @@ router.post('/test-send', upload.any(), async (req: Request, res: Response) => {
         .map((p) => p.trim())
         .filter(Boolean);
 
-  if (!template_id || phoneList.length === 0) {
+  if ((!template_id && !template_name) || phoneList.length === 0) {
     return res.status(400).json({
       error: { code: 'INVALID_INPUT', message: 'template_id and at least one phone number are required' },
-    });
-  }
-
-  const normalizedPhones = phoneList
-    .slice(0, 10)
-    .map((p) => normalisePhoneNumber(p, 'IN'))
-    .filter((n) => n.isValid && n.e164)
-    .map((n) => n.e164 as string);
-
-  if (normalizedPhones.length === 0) {
-    return res.status(400).json({
-      error: { code: 'INVALID_PHONE', message: 'No valid WhatsApp phone numbers provided' },
     });
   }
 
@@ -271,7 +267,7 @@ router.post('/test-send', upload.any(), async (req: Request, res: Response) => {
     client = await pool.connect();
 
     const { rows: accRows } = await client.query(
-      `SELECT phone_number_id, token_encrypted, graph_version FROM whatsapp_accounts WHERE org_id = $1`,
+      `SELECT phone_number_id, waba_id, display_phone, token_encrypted, graph_version FROM whatsapp_accounts WHERE org_id = $1`,
       [orgId]
     );
     if (accRows.length === 0) {
@@ -280,16 +276,29 @@ router.post('/test-send', upload.any(), async (req: Request, res: Response) => {
       });
     }
 
-    const { phone_number_id, token_encrypted, graph_version } = accRows[0];
+    const { phone_number_id, waba_id, display_phone, token_encrypted, graph_version } = accRows[0];
     const token = decryptToken(token_encrypted, env.ENCRYPTION_KEY);
     const waClient = new WhatsAppClient(graph_version || 'v21.0');
+    const senderDigits = (display_phone || '').replace(/\D/g, '');
 
-    const { rows: tRows } = await client.query(
-      `SELECT id, name, language, status, header_type, components FROM templates WHERE id = $1 AND org_id = $2`,
-      [parseInt(template_id, 10), orgId]
-    );
+    const parsedTemplateId = template_id ? parseInt(String(template_id), 10) : NaN;
+    let tRows: any[] = [];
+    if (!Number.isNaN(parsedTemplateId)) {
+      const r = await client.query(
+        `SELECT id, name, language, status, header_type, components FROM templates WHERE id = $1 AND org_id = $2`,
+        [parsedTemplateId, orgId]
+      );
+      tRows = r.rows;
+    }
+    if (tRows.length === 0 && template_name) {
+      const r = await client.query(
+        `SELECT id, name, language, status, header_type, components FROM templates WHERE name = $1 AND org_id = $2 ORDER BY id DESC LIMIT 1`,
+        [String(template_name).trim(), orgId]
+      );
+      tRows = r.rows;
+    }
     if (tRows.length === 0) {
-      return res.status(404).json({ error: { code: 'TEMPLATE_NOT_FOUND', message: 'Template not found' } });
+      return res.status(404).json({ error: { code: 'TEMPLATE_NOT_FOUND', message: 'Template not found. Click Sync from Meta first.' } });
     }
     const template = tRows[0];
     if (template.status?.toLowerCase() !== 'approved') {
@@ -310,9 +319,28 @@ router.post('/test-send', upload.any(), async (req: Request, res: Response) => {
     try {
       mediaId = await resolveTemplateMediaId(waClient, phone_number_id, token, template, uploadedFile, header_image_url);
     } catch (mediaErr: any) {
-      return res.status(400).json({
-        error: { code: 'MEDIA_UPLOAD_FAILED', message: `Failed to upload header media to Meta: ${mediaErr.message}` },
-      });
+      // If a Meta scontent sample URL expired, refresh live sample URL from Meta and retry once
+      if (!uploadedFile && waba_id && typeof header_image_url === 'string' && header_image_url.includes('scontent.whatsapp.net')) {
+        try {
+          const liveTemplates = await waClient.listTemplates(waba_id, token);
+          const fresh = liveTemplates.find((mt: any) => mt.name === template.name && mt.language === template.language)
+            || liveTemplates.find((mt: any) => mt.name === template.name);
+          const freshHandle = (fresh?.components || []).find((c: any) => c.type === 'HEADER')?.example?.header_handle?.[0];
+          if (freshHandle) {
+            mediaId = await resolveTemplateMediaId(waClient, phone_number_id, token, template, undefined, freshHandle);
+          } else {
+            throw mediaErr;
+          }
+        } catch (retryErr: any) {
+          return res.status(400).json({
+            error: { code: 'MEDIA_UPLOAD_FAILED', message: `Failed to upload header media to Meta: ${retryErr.message}` },
+          });
+        }
+      } else {
+        return res.status(400).json({
+          error: { code: 'MEDIA_UPLOAD_FAILED', message: `Failed to upload header media to Meta: ${mediaErr.message}` },
+        });
+      }
     }
 
     const components: any[] = [];
@@ -341,7 +369,27 @@ router.post('/test-send', upload.any(), async (req: Request, res: Response) => {
     components.push(...buttonComponents);
 
     const results: Array<{ phone: string; success: boolean; wa_message_id?: string; error?: string }> = [];
-    for (const targetPhone of normalizedPhones) {
+    for (const rawPhone of phoneList.slice(0, 10)) {
+      const norm = normalisePhoneNumber(rawPhone, 'IN');
+      if (!norm.isValid || !norm.e164) {
+        results.push({
+          phone: rawPhone,
+          success: false,
+          error: `Invalid phone number format: "${rawPhone}". Use country code e.g. +919876543210.`,
+        });
+        continue;
+      }
+
+      const targetPhone = norm.e164;
+      if (senderDigits && targetPhone.replace(/\D/g, '') === senderDigits) {
+        results.push({
+          phone: targetPhone,
+          success: false,
+          error: `Cannot send test to your own WhatsApp Business sender number (${targetPhone}). Enter a customer/personal recipient number.`,
+        });
+        continue;
+      }
+
       let langCode = template.language || 'en';
       let sendRes = await waClient.sendTemplate(
         phone_number_id,

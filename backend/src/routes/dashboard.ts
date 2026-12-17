@@ -86,7 +86,7 @@ router.get('/', async (req: Request, res: Response) => {
     const { rows: contactCounts } = await client.query(
       `SELECT
          COUNT(*)::int as total_contacts,
-         COUNT(*) FILTER (WHERE status = 'active' AND opt_in_confirmed_at IS NOT NULL)::int as active_contacts,
+         COUNT(*) FILTER (WHERE status = 'active')::int as active_contacts,
          COUNT(*) FILTER (WHERE status = 'opted_out')::int as opted_out_contacts
        FROM contacts
        WHERE org_id = $1`,

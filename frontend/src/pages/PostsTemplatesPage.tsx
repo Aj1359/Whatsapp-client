@@ -690,24 +690,30 @@ function TestSendModal({
 }) {
   const metaCreds = JSON.parse(localStorage.getItem('reachflow-active-wa') || '{}');
   const defaultCoupon = getCopyCodeDefault(template);
-  const [phone, setPhone] = useState(metaCreds.displayPhone || '');
-  const [customerName, setCustomerName] = useState(metaCreds.verifiedName || 'Customer');
+  const [phone, setPhone] = useState(() => localStorage.getItem('reachflow-last-test-phones') || '');
+  const [customerName, setCustomerName] = useState('Customer');
   const [couponCode, setCouponCode] = useState(defaultCoupon || '');
   const [headerImageUrl, setHeaderImageUrl] = useState(template.header_url || '');
   const [headerFile, setHeaderFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sendResults, setSendResults] = useState<Array<{ phone: string; success: boolean; wa_message_id?: string; error?: string }> | null>(null);
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!phone.trim()) return;
 
+    localStorage.setItem('reachflow-last-test-phones', phone.trim());
     setLoading(true);
     setError(null);
+    setSendResults(null);
 
     try {
       const fd = new FormData();
-      fd.append('template_id', String((template as any).id || 1));
+      if (template.id) {
+        fd.append('template_id', String(template.id));
+      }
+      fd.append('template_name', template.name);
       fd.append('phones', phone.trim());
       fd.append('customer_name', customerName.trim() || 'Customer');
       if (defaultCoupon !== null) {
@@ -721,11 +727,16 @@ function TestSendModal({
 
       const res = await api.campaigns.testSend(fd);
       const data = (res as any)?.data ?? res;
-      if (data?.sent === 0 && data?.results?.[0]?.error) {
-        setError(data.results[0].error);
+      const results = Array.isArray(data?.results) ? data.results : [];
+      setSendResults(results);
+
+      if (data?.sent === 0 && results[0]?.error) {
+        setError(results[0].error);
         return;
       }
-      onSent(data);
+      if (data?.failed === 0) {
+        onSent(data);
+      }
     } catch (err: any) {
       setError(err.message || 'Failed to dispatch test message');
     } finally {
@@ -765,6 +776,24 @@ function TestSendModal({
           </div>
         )}
 
+        {sendResults && sendResults.length > 0 && (
+          <div className="p-3 bg-gray-50 border border-gray-200 rounded-lg space-y-1.5 text-xs max-h-36 overflow-y-auto">
+            <div className="font-bold text-gray-700 text-[11px] uppercase tracking-wider">
+              Per-Number Test Results:
+            </div>
+            {sendResults.map((r, i) => (
+              <div key={i} className="flex items-start justify-between gap-2 text-[11px] font-mono">
+                <span className="font-bold text-gray-900 shrink-0">{r.phone}</span>
+                {r.success ? (
+                  <span className="text-emerald-700 truncate">Sent ({r.wa_message_id || 'OK'})</span>
+                ) : (
+                  <span className="text-red-600 text-right">{r.error || 'Failed'}</span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
         <form onSubmit={handleSend} className="space-y-3.5 text-xs">
           <div>
             <label className="label">Send Test To Mobile Number(s) *</label>
@@ -773,9 +802,14 @@ function TestSendModal({
               className="input font-mono font-bold"
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
-              placeholder="+919876543210 (comma-separated for multiple)"
+              placeholder="+919876543210 (comma-separated for up to 10)"
               required
             />
+            {metaCreds.displayPhone && (
+              <p className="text-[10px] text-gray-500 mt-1">
+                Sending from: <strong className="font-mono">{metaCreds.displayPhone}</strong> — enter a different personal/customer WhatsApp number to receive the test.
+              </p>
+            )}
           </div>
 
           <div>

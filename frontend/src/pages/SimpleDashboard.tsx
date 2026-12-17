@@ -70,6 +70,12 @@ export default function SimpleDashboard() {
       ]);
       setCampaignProgress(prog);
       setMessages(msgList.data || []);
+
+      // If current tab is empty on initial/campaign switch and there are failures, jump to 'failed' so errors aren't hidden
+      const c = prog?.counts;
+      if (c && statusFilter === 'seen' && c.read === 0 && c.delivered === 0 && c.sent === 0 && c.failed > 0) {
+        setActiveTab('failed');
+      }
     } catch (err: any) {
       console.warn('Failed fetching campaign details:', err.message);
     } finally {
@@ -126,6 +132,16 @@ export default function SimpleDashboard() {
       if (selectedCampaignId === id) fetchCampaignDetails(id, activeTab);
     } catch (err: any) {
       alert(`Failed to cancel: ${err.message}`);
+    }
+  };
+
+  const handleRetryFailed = async (id: number) => {
+    try {
+      await api.campaigns.retryFailed(id);
+      fetchDashboardData();
+      if (selectedCampaignId === id) fetchCampaignDetails(id, activeTab);
+    } catch (err: any) {
+      alert(`Failed to retry: ${err.message}`);
     }
   };
 
@@ -361,15 +377,57 @@ export default function SimpleDashboard() {
                 </>
               )}
               {campaignProgress.campaign?.status === 'paused' && (
+                <>
+                  <button
+                    onClick={() => handleResume(selectedCampaignId)}
+                    className="btn-primary text-xs px-3 py-1.5 flex items-center gap-1"
+                  >
+                    <Play size={13} /> Resume
+                  </button>
+                  <button
+                    onClick={() => handleCancel(selectedCampaignId)}
+                    className="btn-secondary text-xs px-3 py-1.5 flex items-center gap-1 text-red-600 hover:bg-red-50"
+                  >
+                    <XCircle size={13} /> Cancel
+                  </button>
+                </>
+              )}
+              {counts.failed > 0 && campaignProgress.campaign?.status !== 'running' && (
                 <button
-                  onClick={() => handleResume(selectedCampaignId)}
-                  className="btn-primary text-xs px-3 py-1.5 flex items-center gap-1"
+                  onClick={() => handleRetryFailed(selectedCampaignId)}
+                  className="btn-secondary text-xs px-3 py-1.5 flex items-center gap-1 text-amber-800 hover:bg-amber-50"
                 >
-                  <Play size={13} /> Resume
+                  <RefreshCw size={13} /> Retry Failed ({counts.failed})
                 </button>
               )}
             </div>
           </div>
+
+          {(campaignProgress.campaign?.pause_reason || (campaignProgress.failure_reasons && campaignProgress.failure_reasons.length > 0)) && (
+            <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl text-xs text-red-900 space-y-1.5">
+              <div className="font-bold flex items-center gap-1.5">
+                <AlertCircle size={15} className="text-red-600 shrink-0" />
+                <span>Meta Delivery / Failure Details</span>
+              </div>
+              {campaignProgress.campaign?.pause_reason && (
+                <p className="font-semibold">Paused reason: {campaignProgress.campaign.pause_reason}</p>
+              )}
+              {campaignProgress.failure_reasons?.map((fr: any, idx: number) => (
+                <div key={idx} className="flex flex-col gap-0.5 pl-5 text-[11px]">
+                  <div>
+                    <span className="font-mono font-bold text-red-800">[{fr.error_code || 'ERR'}]</span>{' '}
+                    <span>{fr.error_message}</span>{' '}
+                    <span className="font-bold">({fr.count} recipient{fr.count > 1 ? 's' : ''})</span>
+                  </div>
+                  {String(fr.error_code) === '131049' && (
+                    <span className="text-red-700 italic">
+                      Meta blocked this marketing message to protect the user from receiving too many marketing messages on WhatsApp. Try sending later or use a Utility template / wait until the customer messages you.
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* Four Real Status Tabs */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
